@@ -268,7 +268,7 @@ function cleanPeekSettings(settings) {
   next.middleClick = cleanBoolean(next.middleClick, PEEK_DEFAULT_SETTINGS.middleClick);
   next.autoCompactFallback = cleanBoolean(next.autoCompactFallback, PEEK_DEFAULT_SETTINGS.autoCompactFallback);
   next.domainList = typeof next.domainList === "string" ? next.domainList : PEEK_DEFAULT_SETTINGS.domainList;
-  next.domainRules = migratePeekDomainRules(typeof next.domainRules === "string" ? next.domainRules : PEEK_DEFAULT_SETTINGS.domainRules);
+  next.domainRules = readPeekDomainRuleEntries(next.domainRules).map(entry => entry.text).join("");
   next.compactFallbackDomains = typeof next.compactFallbackDomains === "string" ? next.compactFallbackDomains : PEEK_DEFAULT_SETTINGS.compactFallbackDomains;
   next.backdropOpacity = clampNumber(next.backdropOpacity, 0, 100, PEEK_DEFAULT_SETTINGS.backdropOpacity);
   next.backdropBlur = clampNumber(next.backdropBlur, 0, 100, PEEK_DEFAULT_SETTINGS.backdropBlur);
@@ -348,6 +348,10 @@ function parseDomainList(value) {
     .filter(Boolean);
 }
 
+function normalizePeekHostname(hostname) {
+  return typeof hostname === "string" ? hostname.toLowerCase().replace(/\.$/, "") : "";
+}
+
 function normalizeDomainEntry(value) {
   if (typeof value !== "string") {
     return "";
@@ -360,7 +364,7 @@ function normalizeDomainEntry(value) {
     if (!/^[a-z][a-z\d+.-]*:\/\//i.test(entry)) {
       entry = `https://${entry.replace(/^\/\//, "")}`;
     }
-    return new URL(entry).hostname.replace(/\.$/, "");
+    return normalizePeekHostname(new URL(entry).hostname);
   } catch {
     return "";
   }
@@ -372,36 +376,85 @@ function migratePeekDomainRules(value) {
   return value.replace(/((?:^|[\n,;])\s*[^\n,;]+?(?:=|:)\s*)split(?=\s*(?:$|[\n,;]))/gi, "$1overlay");
 }
 
-function parseDomainRules(value) {
-  if (typeof value !== "string" || !value.trim()) {
-    return [];
+function parsePeekDomainRule(line) {
+  const match = line.trim().match(/^(.+?)\s*(?:=|:)\s*(overlay|compact|blocked|split)\s*$/i);
+  if (!match) return null;
+  const domain = normalizeDomainEntry(match[1]);
+  if (!domain) return null;
+  const mode = match[2].toLowerCase();
+  return { domain, mode: mode === "split" ? "overlay" : mode };
+}
+
+function readPeekDomainRuleEntries(value) {
+  if (typeof value !== "string" || !value) return [];
+  const parts = migratePeekDomainRules(value).split(/([\n,;]+)/);
+  const entries = [];
+  const seen = new Set();
+  // Keep the first effective rule and preserve other text and its delimiters.
+  for (let index = 0; index < parts.length; index += 2) {
+    const line = parts[index];
+    const rule = parsePeekDomainRule(line);
+    if (rule) {
+      if (seen.has(rule.domain)) continue;
+      seen.add(rule.domain);
+    }
+    entries.push({ text: (parts[index - 1] ?? "") + line, rule });
   }
-  return migratePeekDomainRules(value)
-    .split(/[\n,;]+/)
-    .map(line => line.trim())
-    .map(line => {
-      const match = line.match(/^(.+?)\s*(?:=|:)\s*(overlay|compact|blocked)\s*$/i);
-      if (!match) {
-        return null;
-      }
-      const domain = normalizeDomainEntry(match[1]);
-      return domain ? { domain, mode: match[2].toLowerCase() } : null;
-    })
+  return entries;
+}
+
+function parseDomainRules(value) {
+  return readPeekDomainRuleEntries(value)
+    .map(entry => entry.rule)
     .filter(Boolean)
     .sort((a, b) => b.domain.length - a.domain.length);
 }
 
-function setPeekDomainRule(value, hostname, mode) {
-  const domain = normalizeDomainEntry(hostname);
-  if (!domain || !["default", "overlay", "compact", "blocked"].includes(mode)) {
-    throw new Error("Règle de site invalide.");
+function editPeekDomainRules(value) {
+  const entries = new Set();
+  const byDomain = new Map();
+  const originalModes = new Map();
+  function append(text) {
+    const entry = { text };
+    entries.add(entry);
+    const rule = parsePeekDomainRule(text);
+    if (!rule) return;
+    if (!byDomain.has(rule.domain)) byDomain.set(rule.domain, []);
+    byDomain.get(rule.domain).push(entry);
+    return rule;
   }
-  const lines = (typeof value === "string" ? value : "").split(/[\n,;]+/).filter(line => {
-    const rule = parseDomainRules(line)[0];
-    return !rule || rule.domain !== domain;
-  }).map(line => line.trim()).filter(Boolean);
-  if (mode !== "default") lines.push(`${domain} = ${mode}`);
-  return lines.join("\n");
+
+  const lines = typeof value === "string" ? value.split(/[\n,;]+/) : [];
+  for (const line of lines) {
+    const text = line.trim();
+    if (!text) continue;
+    const rule = append(text);
+    if (rule && !originalModes.has(rule.domain)) originalModes.set(rule.domain, rule.mode);
+  }
+
+  return {
+    originalMode(domain) {
+      return originalModes.get(domain) ?? null;
+    },
+    set(hostname, mode) {
+      const domain = normalizeDomainEntry(hostname);
+      if (!domain || !["default", "overlay", "compact", "blocked"].includes(mode)) {
+        throw new Error("Règle de site invalide.");
+      }
+      for (const entry of byDomain.get(domain) || []) entries.delete(entry);
+      byDomain.delete(domain);
+      if (mode !== "default") append(`${domain} = ${mode}`);
+    },
+    serialize() {
+      return Array.from(entries, entry => entry.text).join("\n");
+    }
+  };
+}
+
+function setPeekDomainRule(value, hostname, mode) {
+  const rules = editPeekDomainRules(value);
+  rules.set(hostname, mode);
+  return rules.serialize();
 }
 
 function hostMatchesDomain(host, domain) {
@@ -566,13 +619,10 @@ function peekPanelScreenOrigin(settings, panelWidth, panelHeight, screenBase, br
 }
 
 function isPeekAllowedForHost(hostname, settings) {
-  const host = (hostname || "").toLowerCase();
   const mode = settings?.domainListMode || "off";
-  const list = parseDomainList(settings?.domainList);
-  if (mode === "off" || list.length === 0) {
-    return true;
-  }
-  const matched = list.some(domain => hostMatchesDomain(host, domain));
+  if (mode === "off") return true;
+  const host = normalizePeekHostname(hostname);
+  const matched = parseDomainList(settings?.domainList).some(domain => hostMatchesDomain(host, domain));
   if (mode === "blacklist") {
     return !matched;
   }
@@ -583,7 +633,7 @@ function isPeekAllowedForHost(hostname, settings) {
 }
 
 function getDomainRule(hostname, settings) {
-  const host = (hostname || "").toLowerCase();
+  const host = normalizePeekHostname(hostname);
   return parseDomainRules(settings?.domainRules).find(rule => hostMatchesDomain(host, rule.domain)) || null;
 }
 
@@ -613,7 +663,7 @@ function shouldAutoCompact(urlObj, settings) {
   if (!settings || !settings.autoCompactFallback) {
     return false;
   }
-  const host = (urlObj?.hostname || "").toLowerCase();
+  const host = normalizePeekHostname(urlObj?.hostname);
   
   // Check custom user domains first
   const customList = parseDomainList(settings.compactFallbackDomains);
@@ -633,16 +683,16 @@ function samePeekMutationValue(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-function peekMutationDomainRuleMode(domainRules, domain) {
-  return parseDomainRules(domainRules).find(rule => rule.domain === domain)?.mode ?? null;
-}
-
 function clonePeekMutationThemes(themes) {
   return themes.map(item => ({ ...item, colors: { ...item.colors } }));
 }
 
 function applySettingsMutation(current, message) {
   if (message.replace) {
+    if (Object.hasOwn(message, "expectedReplace") &&
+        !samePeekMutationValue(current, cleanPeekSettings(message.expectedReplace))) {
+      return { conflict: { kind: "replace" }, settings: current };
+    }
     const replacement = cleanPeekSettings(message.replace);
     return { settings: replacement };
   }
@@ -665,8 +715,9 @@ function applySettingsMutation(current, message) {
     next[change.key] = change.value;
   }
 
-  let domainRules = current.domainRules;
-  for (const operation of Array.isArray(message.domainRules) ? message.domainRules : []) {
+  const ruleOperations = Array.isArray(message.domainRules) ? message.domainRules : [];
+  const rules = ruleOperations.length ? editPeekDomainRules(current.domainRules) : null;
+  for (const operation of ruleOperations) {
     const domain = normalizeDomainEntry(operation?.domain);
     if (!domain || domain.length > 253) {
       throw new Error("Domaine de règle invalide.");
@@ -674,13 +725,13 @@ function applySettingsMutation(current, message) {
     if (!["default", "overlay", "compact", "blocked"].includes(operation.mode)) {
       throw new Error("Mode de règle invalide.");
     }
-    const actual = peekMutationDomainRuleMode(current.domainRules, domain);
+    const actual = rules.originalMode(domain);
     if (Object.hasOwn(operation, "expected") && actual !== (operation.expected ?? null)) {
       reportConflict("domainRule", domain, operation.expected ?? null, actual);
     }
-    domainRules = setPeekDomainRule(domainRules, domain, operation.mode);
+    rules.set(domain, operation.mode);
   }
-  next.domainRules = domainRules;
+  if (rules) next.domainRules = rules.serialize();
 
   let savedThemes = next.savedThemes;
   for (const operation of Array.isArray(message.savedThemes) ? message.savedThemes : []) {

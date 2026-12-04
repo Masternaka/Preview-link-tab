@@ -15,14 +15,10 @@
   // In embedded documents, only relay keyboard/navigation information to the
   // top-level preview. The full interface must never be rendered in a frame.
   if (window.top !== window.self) {
-    document.addEventListener("keydown", event => {
-      if (event.key === "Escape" && !event.defaultPrevented && !isComposingKey(event)) {
-        window.top.postMessage({ source: "peek-preview", type: "CLOSE_PEEK_PREVIEW" }, "*");
-      }
-    }, true);
     // Only the direct preview frame is activated by its parent. Ordinary site
     // frames never save reading positions or run the navigation watcher.
     let active = false;
+    let frameRequestId = null;
     let currentUrl = window.location.href;
     let navigationTimer = 0;
     let saveTimer = 0;
@@ -38,9 +34,32 @@
         });
       } catch { /* An extension reload must not break the embedded page. */ }
     };
-    const announce = () => window.top.postMessage({
-      source: "peek-preview", type: "PEEK_FRAME_NAVIGATION", url: window.location.href
-    }, "*");
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape" && event.isTrusted && !event.defaultPrevented && !isComposingKey(event)) {
+        send("ESCAPE_FROM_FRAME", { requestId: active ? frameRequestId : null });
+      }
+    });
+    const announce = () => {
+      if (window.parent === window.top) {
+        window.top.postMessage({ source: "peek-preview", type: "PEEK_FRAME_READY" }, "*");
+      }
+    };
+    const report = () => {
+      const requestId = frameRequestId;
+      const href = currentUrl;
+      send("REPORT_PREVIEW_FRAME", { requestId }, response => {
+        if (!response?.ok || frameRequestId !== requestId || active) return;
+        if (window.location.href !== href) {
+          currentUrl = window.location.href;
+          report();
+          return;
+        }
+        active = true;
+        lastPosition = { x: window.scrollX, y: window.scrollY };
+        restore();
+        navigationTimer = window.setInterval(navigation, 500);
+      });
+    };
     const save = () => {
       window.clearTimeout(saveTimer);
       if (active && !restoring) send("SAVE_READING_POSITION", lastPosition);
@@ -77,17 +96,20 @@
       stopRestore();
       currentUrl = window.location.href;
       lastPosition = { x: window.scrollX, y: window.scrollY };
-      announce();
+      report();
       restore();
     };
     window.addEventListener("message", event => {
       if (event.source !== window.parent || window.parent !== window.top || event.data?.source !== "peek-preview-host") return;
-      if (event.data.type === "ACTIVATE_READING_POSITION" && !active) {
-        active = true;
-        lastPosition = { x: window.scrollX, y: window.scrollY };
-        restore();
-        navigationTimer = window.setInterval(navigation, 500);
+      if (event.data.type !== "SYNC_PREVIEW_FRAME" ||
+          typeof event.data.requestId !== "string" || !/^[a-f0-9]{32}$/.test(event.data.requestId)) return;
+      frameRequestId = event.data.requestId;
+      if (active && currentUrl !== window.location.href) {
+        navigation();
+        return;
       }
+      currentUrl = window.location.href;
+      report();
     });
     window.addEventListener("scroll", () => {
       if (!active || restoring) return;
@@ -106,6 +128,7 @@
       stopRestore();
       window.clearInterval(navigationTimer);
       active = false;
+      frameRequestId = null;
     });
     window.addEventListener("pageshow", announce);
     announce();
@@ -124,6 +147,8 @@
     openButton: null,
     popupButton: null,
     copyButton: null,
+    copyStatus: null,
+    copyManualButton: null,
     refreshButton: null,
     helpOpenButton: null,
     helpPopupButton: null,
@@ -139,12 +164,15 @@
     previouslyFocused: null,
     previewHistory: [],
     previewHistoryIndex: -1,
-    isPaused: false,
+    isPaused: null,
     isPinned: false
   };
 
   let finishPanelGesture = null;
   let closeId = 0;
+  let compactOpeningForPreview = null;
+  let copyRequestId = 0;
+  let copyStatusTimer = 0;
   let lastHoveredAnchor = null;
   let overlayPositionFrame = 0;
   let overlayResizeTimer = 0;
@@ -153,6 +181,7 @@
   let overlayPositionAttempts = 0;
   let overlayPanelObserver = null;
   let previewLoadTimer = 0;
+  let previewFrameRequest = null;
   let settingsSaveTimer = 0;
   let persistedSettings = null;
   const settingsDraft = new Map();
@@ -190,9 +219,22 @@
   });
 
   if (typeof chrome !== "undefined" && chrome.runtime?.onMessage) {
-    chrome.runtime.onMessage.addListener(message => {
-      if (message?.type === "SITE_PAUSE_CHANGED" && message.hostname === new URL(window.location.href).hostname) {
-        STATE.isPaused = message.paused === true;
+    chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+      if (message?.type === "PREVIEW_FRAME_REPORTED") {
+        sendResponse({ ok: confirmPreviewFrame(message) });
+        return;
+      }
+      if (message?.type === "FRAME_ESCAPE") {
+        const previewIsOpen = STATE.root?.classList.contains("peek-visible");
+        if (!previewIsOpen || (previewFrameRequest && message.requestId === previewFrameRequest.id)) {
+          handleEscape();
+        }
+        return;
+      }
+      if (message?.type === "SITE_PAUSE_CHANGED" && typeof message.hostname === "string" &&
+          normalizePeekHostname(message.hostname) === normalizePeekHostname(new URL(window.location.href).hostname) &&
+          typeof message.paused === "boolean") {
+        STATE.isPaused = message.paused;
         return;
       }
       if (message?.type === "PREVIEW_URL" && message.url) {
@@ -220,9 +262,12 @@
     } catch { /* A stale extension context must not interrupt the host page. */ }
     try {
       chrome.runtime.sendMessage({ type: "GET_SITE_PAUSE" }, response => {
-        if (!chrome.runtime.lastError && response?.ok) STATE.isPaused = response.paused === true;
+        // A live notification may have arrived after this read was requested.
+        if (!chrome.runtime.lastError && response?.ok && typeof response.paused === "boolean" && STATE.isPaused === null) {
+          STATE.isPaused = response.paused;
+        }
       });
-    } catch { /* The page can still use the saved settings after a context reload. */ }
+    } catch { /* Keep the page's native link behavior if pause cannot be read. */ }
   }
 
   document.addEventListener("pointerover", event => {
@@ -239,9 +284,12 @@
 
     const root = document.createElement("div");
     root.id = ROOT_ID;
+    root.setAttribute("role", "dialog");
+    root.setAttribute("aria-modal", "true");
+    root.setAttribute("aria-label", "Aperçu du lien");
     root.innerHTML = `
-      <div class="peek-backdrop" data-peek-close></div>
-      <section class="peek-panel" role="dialog" aria-modal="true" aria-label="Aperçu du lien" tabindex="-1">
+      <div class="peek-backdrop" data-peek-close aria-hidden="true"></div>
+      <section class="peek-panel" tabindex="-1">
         <div class="peek-resize-handle peek-resize-n" data-direction="n"></div>
         <div class="peek-resize-handle peek-resize-s" data-direction="s"></div>
         <div class="peek-resize-handle peek-resize-e" data-direction="e"></div>
@@ -426,7 +474,6 @@
             </div>
           </div>
         </div>
-      </div>
       </section>
       <div class="peek-actions">
         ${peekIconButton("peek-settings-button", "settings", "Paramètres de l’aperçu", "Paramètres de l’aperçu")}
@@ -438,6 +485,10 @@
         ${peekIconButton("peek-popup", "popup", "Fenêtre compacte", "Fenêtre compacte")}
         ${peekIconButton("peek-open", "external", "Nouvel onglet", "Nouvel onglet")}
         ${peekIconButton("peek-close", "close", "Fermer", "Fermer")}
+      </div>
+      <div class="peek-copy-notice">
+        <span class="peek-copy-status" role="status"></span>
+        <button type="button" class="peek-copy-manual" hidden>Copier manuellement</button>
       </div>
     `;
 
@@ -452,6 +503,8 @@
     STATE.openButton = root.querySelector(".peek-open");
     STATE.popupButton = root.querySelector(".peek-popup");
     STATE.copyButton = root.querySelector(".peek-copy");
+    STATE.copyStatus = root.querySelector(".peek-copy-status");
+    STATE.copyManualButton = root.querySelector(".peek-copy-manual");
     STATE.refreshButton = root.querySelector(".peek-refresh");
     STATE.helpOpenButton = root.querySelector(".peek-help-open");
     STATE.helpPopupButton = root.querySelector(".peek-help-popup");
@@ -478,9 +531,12 @@
     STATE.openButton.addEventListener("click", openCurrentInTab);
     STATE.helpOpenButton.addEventListener("click", openCurrentInTab);
     root.querySelector(".peek-help-retry").addEventListener("click", refreshPreview);
-    STATE.popupButton.addEventListener("click", () => openCurrentInPopup(true));
-    STATE.helpPopupButton.addEventListener("click", () => openCurrentInPopup(true));
+    STATE.popupButton.addEventListener("click", openCurrentInPopup);
+    STATE.helpPopupButton.addEventListener("click", openCurrentInPopup);
     STATE.copyButton.addEventListener("click", copyCurrentUrl);
+    STATE.copyManualButton.addEventListener("click", event => {
+      if (event.isTrusted) openManualCopy();
+    });
     STATE.backButton.addEventListener("click", () => navigatePreviewHistory(-1));
     STATE.forwardButton.addEventListener("click", () => navigatePreviewHistory(1));
     STATE.pinButton.addEventListener("click", togglePinnedPreview);
@@ -567,7 +623,6 @@
     const text = label.length > 90 ? `${label.slice(0, 87)}…` : label;
     STATE.title.textContent = text;
     STATE.urlLabel.textContent = url.hostname;
-    STATE.urlLabel.title = url.href;
     if (STATE.favicon) {
       // Do not disclose every previewed domain to a third-party favicon service.
       STATE.favicon.src = new URL("/favicon.ico", url.origin).href;
@@ -592,7 +647,7 @@
   }
 
   function canPreviewUrl(url) {
-    if (STATE.isPaused) return false;
+    if (!persistedSettings || settingsReadFailed || STATE.isPaused !== false) return false;
     const domainRule = getDomainRule(url.hostname, STATE.settings);
     return domainRule ? domainRule.mode !== "blocked" : isPeekAllowedForHost(url.hostname, STATE.settings);
   }
@@ -603,8 +658,7 @@
     }
     const domainRule = getDomainRule(url.hostname, STATE.settings);
     if (domainRule?.mode !== "overlay" && (domainRule?.mode === "compact" || STATE.settings.openMode === "compact" || shouldAutoCompact(url, STATE.settings))) {
-      STATE.currentUrl = url.href;
-      openUrlInPopup(url.href, false);
+      openUrlInPopup(url.href);
       return;
     }
 
@@ -618,6 +672,8 @@
     STATE.previewHistory = [url.href];
     STATE.previewHistoryIndex = 0;
     STATE.isPinned = false;
+    const ruleStatus = root.querySelector(".peek-site-status");
+    if (ruleStatus) ruleStatus.textContent = "";
     updateHeaderMeta(anchor, url, label);
     syncPreviewControls();
     root.classList.add("peek-preparing", "peek-visible", "peek-loading");
@@ -628,7 +684,7 @@
     // position and animation, rather than switching animations mid-opening.
     applyOverlayLayout();
     startPreviewLoadTimer();
-    STATE.iframe.src = url.href;
+    loadPreviewFrame(url.href);
     root.classList.remove("peek-preparing");
     startOverlayPanelObserver();
     STATE.panel.focus({ preventScroll: true });
@@ -653,6 +709,7 @@
     STATE.previewHistory.push(url.href);
     STATE.previewHistoryIndex = STATE.previewHistory.length - 1;
     STATE.currentUrl = url.href;
+    clearCopyStatus();
     updateHeaderMeta({ textContent: "Aperçu", getAttribute: () => null }, url, "Aperçu");
     syncPreviewControls();
   }
@@ -664,7 +721,7 @@
     }
     STATE.previewHistoryIndex = nextIndex;
     STATE.currentUrl = STATE.previewHistory[nextIndex];
-    STATE.iframe.src = STATE.currentUrl;
+    loadPreviewFrame(STATE.currentUrl);
     startPreviewLoadTimer();
     try {
       updateHeaderMeta({ textContent: "Aperçu", getAttribute: () => null }, new URL(STATE.currentUrl), "Aperçu");
@@ -678,7 +735,11 @@
     const host = STATE.root?.querySelector?.(".peek-site-host");
     const select = STATE.root?.querySelector?.(".peek-site-mode");
     if (!host || !select || !STATE.currentUrl) return;
-    const hostname = new URL(STATE.currentUrl).hostname;
+    const hostname = normalizePeekHostname(new URL(STATE.currentUrl).hostname);
+    if (host.textContent !== hostname) {
+      const status = STATE.root.querySelector(".peek-site-status");
+      if (status) status.textContent = "";
+    }
     host.textContent = hostname;
     select.value = parseDomainRules(STATE.settings.domainRules).find(rule => rule.domain === hostname)?.mode || "default";
   }
@@ -686,18 +747,20 @@
   function savePreviewSiteRule() {
     const url = STATE.currentUrl;
     if (!url) return;
+    const previewId = closeId;
     const button = STATE.root.querySelector(".peek-site-save");
     const status = STATE.root.querySelector(".peek-site-status");
     const mode = STATE.root.querySelector(".peek-site-mode").value;
     button.disabled = true;
-    const failed = () => { button.disabled = false; status.textContent = "Échec de la sauvegarde. Réessayez."; };
+    const finish = message => {
+      button.disabled = false;
+      if (closeId === previewId && STATE.currentUrl === url) status.textContent = message;
+    };
+    const failed = () => finish("Échec de la sauvegarde. Réessayez.");
     try {
       chrome.runtime.sendMessage({ type: "SET_DOMAIN_RULE", url, mode }, response => {
-        button.disabled = false;
         if (chrome.runtime.lastError || !response?.ok) { failed(); return; }
-        STATE.settings.domainRules = response.domainRules;
-        status.textContent = mode === "default" ? "Règle supprimée : réglage général ou hérité rétabli." : `Règle enregistrée pour ${response.hostname}.`;
-        syncPreviewSiteRule();
+        finish(mode === "default" ? "Règle supprimée : réglage général ou hérité rétabli." : `Règle enregistrée pour ${response.hostname}.`);
       });
     } catch { failed(); }
   }
@@ -733,6 +796,28 @@
         setPreviewBlocked("Le chargement n’a pas pu être confirmé. La page peut être lente ou refuser l’intégration. Essayez une fenêtre compacte ou un nouvel onglet.");
       }
     }, 12000);
+  }
+
+  function loadPreviewFrame(url) {
+    previewFrameRequest = null;
+    clearCopyStatus();
+    STATE.iframe.src = url;
+  }
+
+  function confirmPreviewFrame(message) {
+    if (!previewFrameRequest || message.requestId !== previewFrameRequest.id ||
+        !STATE.currentUrl || !STATE.root?.classList.contains("peek-visible")) return false;
+    let url;
+    try {
+      url = new URL(message.url);
+    } catch {
+      return false;
+    }
+    if (url.origin !== previewFrameRequest.origin) return false;
+    clearPreviewLoadTimer();
+    STATE.root.classList.remove("peek-loading", "peek-blocked");
+    recordPreviewNavigation(url.href);
+    return true;
   }
 
   function clearPreviewLoadTimer() {
@@ -1032,6 +1117,8 @@
     STATE.previewHistory = [];
     STATE.previewHistoryIndex = -1;
     STATE.isPinned = false;
+    previewFrameRequest = null;
+    clearCopyStatus();
     STATE.iframe.removeAttribute("src");
     clearPreviewLoadTimer();
     stopOverlayPanelObserver();
@@ -1073,16 +1160,40 @@
     }, speedMs + 60);
   }
 
-  function copyCurrentUrl() {
-    if (!STATE.currentUrl || !navigator.clipboard?.writeText) {
-      return;
+  function clearCopyStatus() {
+    copyRequestId++;
+    window.clearTimeout(copyStatusTimer);
+    copyStatusTimer = 0;
+    if (STATE.copyStatus) STATE.copyStatus.textContent = "";
+    if (STATE.copyManualButton) {
+      if (document.activeElement === STATE.copyManualButton) STATE.copyButton.focus({ preventScroll: true });
+      STATE.copyManualButton.hidden = true;
     }
-    navigator.clipboard.writeText(STATE.currentUrl).then(() => {
-      STATE.copyButton.title = "URL copiée";
-      window.setTimeout(() => {
-        if (STATE.copyButton) STATE.copyButton.title = "Copier l'URL";
-      }, 1200);
-    }).catch(() => {});
+  }
+
+  async function copyCurrentUrl() {
+    const url = STATE.currentUrl;
+    if (!url) return;
+    const requestId = ++copyRequestId;
+    let copied = false;
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(url);
+        copied = true;
+      }
+    } catch { /* Keep the address available for an explicit manual copy. */ }
+    if (requestId !== copyRequestId || !STATE.root?.classList.contains("peek-visible")) return;
+
+    clearCopyStatus();
+    STATE.copyStatus.textContent = copied ? "URL copiée." : "Impossible de copier automatiquement l’URL.";
+    STATE.copyManualButton.hidden = copied;
+    if (copied) copyStatusTimer = window.setTimeout(clearCopyStatus, 2500);
+  }
+
+  function openManualCopy() {
+    if (!STATE.currentUrl || !STATE.root?.classList.contains("peek-visible") || STATE.copyManualButton.hidden) return;
+    // A native dialog keeps the full address out of the host page's DOM.
+    window.prompt("Copiez cette adresse.", STATE.currentUrl);
   }
 
   function refreshPreview() {
@@ -1091,7 +1202,7 @@
     }
     STATE.root?.classList.add("peek-loading");
     STATE.root?.classList.remove("peek-blocked");
-    STATE.iframe.src = STATE.currentUrl;
+    loadPreviewFrame(STATE.currentUrl);
     startPreviewLoadTimer();
   }
 
@@ -1132,75 +1243,66 @@
     }
   }
 
-  function openCurrentInPopup(closeAfterOpen = STATE.settings.closeAfterOpen) {
-    if (!STATE.currentUrl) {
-      return;
-    }
-    openUrlInPopup(STATE.currentUrl, closeAfterOpen);
-  }
-
-  function openUrlInPopup(url, closeAfterOpen) {
-    const failed = () => showPreviewNotice("Impossible d’ouvrir la fenêtre compacte. Rechargez cette page, puis réessayez.");
-    const launch = () => {
-      const payload = {
-        type: "OPEN_COMPACT_WINDOW",
-        url,
-        settings: {
-          openMode: STATE.settings.openMode,
-          size: STATE.settings.size,
-          position: STATE.settings.position,
-          customWidth: STATE.settings.customWidth,
-          customHeight: STATE.settings.customHeight,
-          customLeft: STATE.settings.customLeft,
-          customTop: STATE.settings.customTop
-        }
-      };
-
-      if (typeof chrome === "undefined" || !chrome.runtime?.sendMessage) {
-        window.open(url, "_blank", "noopener,noreferrer,width=960,height=540");
-        if (closeAfterOpen) {
-          closePreview();
-        }
-        return;
-      }
-
-      try {
-        chrome.runtime.sendMessage(payload, response => {
-          if (chrome.runtime.lastError || !response?.ok) {
-            try {
-              chrome.runtime.sendMessage({ type: "OPEN_URL_IN_TAB", url }, fallback => {
-                if (chrome.runtime.lastError || !fallback?.ok) {
-                  window.open(url, "_blank", "noopener,noreferrer");
-                }
-              });
-            } catch {
-              failed();
-            }
-          }
-          if (closeAfterOpen) {
-            closePreview();
-          }
-        });
-      } catch {
-        failed();
-      }
+  function openCurrentInPopup() {
+    const id = closeId;
+    if (!STATE.currentUrl || compactOpeningForPreview === id) return;
+    compactOpeningForPreview = id;
+    const url = STATE.currentUrl;
+    const settings = STATE.settings;
+    const closeAfterOpen = settings.closeAfterOpen;
+    const isSourcePreview = () => closeId === id &&
+      STATE.root?.classList.contains("peek-visible") && !STATE.root.classList.contains("peek-closing");
+    const complete = opened => {
+      if (compactOpeningForPreview === id) compactOpeningForPreview = null;
+      if (opened && closeAfterOpen && isSourcePreview()) closePreview();
     };
 
-    if (STATE.root?.classList.contains("peek-visible") && getAnimationMs() > 0) {
+    const duration = closeAfterOpen ? getAnimationMs() : 0;
+    if (isSourcePreview() && duration > 0) {
       STATE.root.classList.add("peek-to-compact");
-      setTimeout(() => {
-        STATE.root?.classList.remove("peek-to-compact");
-        launch();
-        if (closeAfterOpen) {
-          closePreview();
+      window.setTimeout(() => {
+        if (!isSourcePreview()) {
+          complete(false);
+          return;
         }
-      }, getAnimationMs());
+        STATE.root.classList.remove("peek-to-compact");
+        openUrlInPopup(url, settings, complete);
+      }, duration);
       return;
     }
+    openUrlInPopup(url, settings, complete);
+  }
 
-    launch();
-    if (closeAfterOpen && STATE.root?.classList.contains("peek-visible")) {
-      closePreview();
+  function openUrlInPopup(url, settings = STATE.settings, complete = () => {}) {
+    const { size, position, customWidth, customHeight, customLeft, customTop } = settings;
+    const failed = () => {
+      showPreviewNotice("Impossible de confirmer l’ouverture. Rechargez cette page avant de réessayer.");
+      complete(false);
+    };
+    try {
+      chrome.runtime.sendMessage({
+        type: "OPEN_COMPACT_WINDOW", url,
+        settings: { size, position, customWidth, customHeight, customLeft, customTop }
+      }, response => {
+        if (chrome.runtime.lastError || !response || typeof response.ok !== "boolean") {
+          failed();
+          return;
+        }
+        if (response.ok) {
+          complete(true);
+          return;
+        }
+        try {
+          chrome.runtime.sendMessage({ type: "OPEN_URL_IN_TAB", url }, fallback => {
+            if (chrome.runtime.lastError || !fallback?.ok) failed();
+            else complete(true);
+          });
+        } catch {
+          failed();
+        }
+      });
+    } catch {
+      failed();
     }
   }
 
@@ -1322,7 +1424,9 @@
           return;
         }
         chrome.storage.local.get(PEEK_DEFAULT_SETTINGS, stored => {
-          resolve(chrome.runtime?.lastError ? null : cleanSettings(stored));
+          resolve(chrome.runtime?.lastError || !stored || typeof stored !== "object" || Array.isArray(stored)
+            ? null
+            : cleanSettings(stored));
         });
       } catch {
         resolve(null);
@@ -1545,49 +1649,38 @@
           return;
         }
       }
-      if (event.key !== "Escape" || !STATE.settings.closeWithEsc) {
-        return;
-      }
-      if (STATE.root?.classList.contains("peek-settings-open")) {
-        STATE.root.classList.remove("peek-settings-open");
-        STATE.settingsButton?.setAttribute("aria-expanded", "false");
-        return;
-      }
-      if (STATE.compactWindowId != null && !STATE.root?.classList.contains("peek-visible")) {
-        requestCompactWindowClose();
-        return;
-      }
-      if (!STATE.root?.classList.contains("peek-visible")) {
-        return;
-      }
-      closePreview();
+      if (event.key === "Escape") handleEscape();
     },
     true
   );
+
+  function handleEscape() {
+    if (!persistedSettings || settingsReadFailed || !STATE.settings.closeWithEsc) return;
+    if (!STATE.root?.classList.contains("peek-visible")) {
+      if (STATE.compactWindowId != null) {
+        requestCompactWindowClose();
+      }
+      return;
+    }
+    if (STATE.root.classList.contains("peek-settings-open")) {
+      STATE.root.classList.remove("peek-settings-open");
+      STATE.settingsButton?.setAttribute("aria-expanded", "false");
+      return;
+    }
+    closePreview();
+  }
 
   window.addEventListener("message", event => {
     if (event.data?.source !== "peek-preview" || event.source !== STATE.iframe?.contentWindow) {
       return;
     }
-    if (event.data.type === "CLOSE_PEEK_PREVIEW" && STATE.settings.closeWithEsc) {
-      closePreview();
-    }
-    if (event.data.type === "PEEK_FRAME_NAVIGATION" && typeof event.data.url === "string") {
-      if (!STATE.currentUrl || !STATE.root?.classList.contains("peek-visible")) {
-        return;
-      }
-      try {
-        const url = new URL(event.data.url);
-        if (!["http:", "https:"].includes(url.protocol) || url.origin !== event.origin) {
-          return;
-        }
-      } catch {
-        return;
-      }
-      clearPreviewLoadTimer();
-      STATE.root.classList.remove("peek-loading", "peek-blocked");
-      recordPreviewNavigation(event.data.url);
-      STATE.iframe.contentWindow.postMessage?.({ source: "peek-preview-host", type: "ACTIVATE_READING_POSITION" }, event.origin);
+    if (event.data.type === "PEEK_FRAME_READY" && /^https?:\/\//.test(event.origin) &&
+        STATE.currentUrl && STATE.root?.classList.contains("peek-visible")) {
+      // The shared DOM channel identifies the iframe. Its URL travels only
+      // through the extension's messaging APIs.
+      const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+      previewFrameRequest = { id, origin: event.origin };
+      event.source.postMessage({ source: "peek-preview-host", type: "SYNC_PREVIEW_FRAME", requestId: id }, event.origin);
     }
   });
 
@@ -1619,10 +1712,12 @@
       window.close();
       return;
     }
-    chrome.runtime.sendMessage({
-      type: "CLOSE_COMPACT_WINDOW",
-      windowId: STATE.compactWindowId
-    });
+    try {
+      chrome.runtime.sendMessage({
+        type: "CLOSE_COMPACT_WINDOW",
+        windowId: STATE.compactWindowId
+      }, () => { void chrome.runtime.lastError; });
+    } catch { /* The window or extension context can disappear during closure. */ }
   }
 
   function panelGestureRect(start, direction, dx, dy, viewportWidth, viewportHeight) {

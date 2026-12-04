@@ -45,13 +45,6 @@
           </svg>
           Apparence
         </button>
-        <button type="button" id="tab-sites" class="section-nav-btn" data-section="sites" role="tab" aria-controls="section-sites" aria-selected="false" tabindex="-1">
-          <svg viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="9"/>
-            <path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18Z"/>
-          </svg>
-          Sites
-        </button>
         <button type="button" id="tab-data" class="section-nav-btn" data-section="data" role="tab" aria-controls="section-data" aria-selected="false" tabindex="-1">
           <svg viewBox="0 0 24 24" aria-hidden="true">
             <path d="M12 3v12m-4-4 4 4 4-4M5 15v5h14v-5"/>
@@ -260,7 +253,7 @@
                         Couleurs du thème
                       </legend>
                       <p class="hint wide-field">
-                        Couleurs du thème sélectionné. Choisissez « Personnalisé » pour les modifier.
+                        Choisissez « Personnalisé » ou le bouton « Modifier ce thème » dans « Mes thèmes » pour changer la palette.
                       </p>
                       <label>
                         <span>
@@ -338,7 +331,7 @@
                         <span>
                           Opacité de l'arrière-plan (%)
                         </span>
-                        <input type="number" name="customBackdropOpacity" min="0" max="85" step="5">
+                        <input type="number" name="customBackdropOpacity" min="0" max="85" step="1">
                       </label>
                     </fieldset>
                   </div>
@@ -350,7 +343,7 @@
                 <span>
                   Mes thèmes
                   <small>
-                    Nommer, enregistrer ou supprimer une palette
+                    Modifier, enregistrer ou supprimer une palette
                   </small>
                 </span>
                 <span class="disclosure" aria-hidden="true">
@@ -366,15 +359,21 @@
                     <input id="theme-name" type="text" maxlength="80" placeholder="Mon thème">
                   </label>
                   <div class="backup-actions">
+                    <button type="button" id="edit-theme" disabled>
+                      Modifier ce thème
+                    </button>
                     <button type="button" id="save-theme">
                       Enregistrer ce thème
                     </button>
                     <button type="button" id="delete-theme" disabled>
                       Supprimer ce thème
                     </button>
+                    <button type="button" id="cancel-theme-edit" hidden>
+                      Annuler la modification
+                    </button>
                   </div>
-                  <p class="hint">
-                    Vos thèmes apparaissent dans « Mes thèmes ». Un nom existant remplace sa palette.
+                  <p class="hint" id="theme-library-hint">
+                    Un nom existant remplace sa palette.
                   </p>
                 </div>
               </div>
@@ -683,166 +682,6 @@
               </div>
             </details>
           </section>
-          <section id="section-sites" class="form-section" data-section="sites" role="tabpanel" aria-labelledby="tab-sites" tabindex="0" hidden>
-            <div class="section-intro">
-              <h2>
-                Chaque site, ses préférences
-              </h2>
-              <p>
-                Une pause temporaire ou une règle qui reste.
-              </p>
-            </div>
-            <div class="settings-card current-site-card">
-              <div class="current-site-heading">
-                <span class="site-dot" aria-hidden="true">
-                </span>
-                <div>
-                  <span class="eyebrow">
-                    SITE COURANT
-                  </span>
-                  <strong id="current-site">
-                    Ouvrez une page web
-                  </strong>
-                </div>
-              </div>
-              <button type="button" id="pause-site" class="secondary-button" disabled>
-                Mettre en pause sur ce site
-              </button>
-              <p class="hint">
-                Jusqu’à réactivation ou redémarrage du navigateur.
-              </p>
-              <div class="site-rule-fields">
-                <label>
-                  <span>
-                    Ouvrir les liens vers ce site en…
-                  </span>
-                  <select id="current-site-mode" disabled>
-                    <option value="default">
-                      Réglage général / règle héritée
-                    </option>
-                    <option value="overlay">
-                      Aperçu intégré
-                    </option>
-                    <option value="compact">
-                      Fenêtre compacte
-                    </option>
-                    <option value="blocked">
-                      Désactivé
-                    </option>
-                  </select>
-                </label>
-                <button type="button" id="save-site-rule" disabled>
-                  Mémoriser la règle
-                </button>
-              </div>
-              <p id="effective-site-rule" class="hint" role="status"></p>
-              <p id="site-status" class="hint" role="status">
-              </p>
-            </div>
-            <details class="settings-details">
-              <summary>
-                <span>
-                  Autoriser ou exclure des sites
-                  <small>
-                    Définir les domaines où l’aperçu est disponible
-                  </small>
-                </span>
-                <span class="disclosure" aria-hidden="true">
-                  ⌄
-                </span>
-              </summary>
-              <div class="details-content">
-                <label>
-                  <span>
-                    Liste de domaines
-                  </span>
-                  <select name="domainListMode">
-                    <option value="off">
-                      Désactivée
-                    </option>
-                    <option value="blacklist">
-                      Exclure ces domaines
-                    </option>
-                    <option value="whitelist">
-                      Autoriser uniquement ces domaines
-                    </option>
-                  </select>
-                </label>
-                <label class="wide-field">
-                  <span>
-                    Domaines (un par ligne ou séparés par des virgules)
-                  </span>
-                  <textarea name="domainList" rows="3" placeholder="exemple.com, banque.fr">
-                  </textarea>
-                </label>
-              </div>
-            </details>
-            <details class="settings-details domain-rules-details">
-              <summary>
-                <span>
-                  Règles par site
-                  <small>
-                    Attribuer un mode d’ouverture à chaque domaine
-                  </small>
-                </span>
-                <span class="disclosure" aria-hidden="true">
-                  ⌄
-                </span>
-              </summary>
-              <div class="details-content">
-                <input type="hidden" name="domainRules">
-                <p class="hint">La règle du domaine le plus précis est prioritaire. Les changements de cette liste prennent effet après Sauvegarder.</p>
-                <div id="domain-rules-list" class="domain-rules-list" aria-label="Règles par site"></div>
-                <div class="rule-editor">
-                  <label for="rule-domain">Domaine ou URL
-                    <input id="rule-domain" type="text" placeholder="exemple.com" aria-describedby="rule-error">
-                  </label>
-                  <label for="rule-mode">Mode d’ouverture
-                    <select id="rule-mode">
-                      <option value="overlay">Aperçu intégré</option>
-                      <option value="compact">Fenêtre compacte</option>
-                      <option value="blocked">Désactivé</option>
-                    </select>
-                  </label>
-                  <div class="rule-actions">
-                    <button type="button" id="add-domain-rule">Ajouter la règle</button>
-                    <button type="button" id="cancel-rule-edit" hidden>Annuler l’édition</button>
-                  </div>
-                  <p id="rule-error" class="hint" role="alert"></p>
-                </div>
-              </div>
-            </details>
-            <details class="settings-details">
-              <summary>
-                <span>
-                  Sites incompatibles
-                  <small>
-                    Préférer une fenêtre compacte quand l’intégration est bloquée
-                  </small>
-                </span>
-                <span class="disclosure" aria-hidden="true">
-                  ⌄
-                </span>
-              </summary>
-              <div class="details-content">
-                <label class="check-row">
-                  <input type="checkbox" name="autoCompactFallback">
-                  <span class="switch" aria-hidden="true">
-                  </span>
-                  <span>
-                    Ouverture compacte automatique pour les sites bloqués
-                  </span>
-                </label>
-                <label class="wide-field">
-                  <span>
-                    Domaines redirigés (un par ligne ou séparés par des virgules)
-                  </span>
-                  <textarea name="compactFallbackDomains" rows="2" placeholder="site-incompatible.com, autre.net">
-                  </textarea>
-                </label>
-              </div>
-            </details>
-          </section>
           <section id="section-data" class="form-section" data-section="data" role="tabpanel" aria-labelledby="tab-data" tabindex="0" hidden>
             <div class="section-intro">
               <h2>
@@ -860,7 +699,7 @@
                   transférer
                 </h3>
                 <p>
-                  Exportez vos préférences et vos thèmes personnels.
+                  Exportez vos préférences et vos thèmes personnels enregistrés.
                 </p>
               </div>
               <div class="card-fields">
@@ -884,7 +723,7 @@
                   Revenir aux valeurs initiales
                 </h3>
                 <p>
-                  Rétablir les préférences et effacer la bibliothèque de thèmes personnels.
+                  Rétablir les préférences et effacer les thèmes personnels et les règles par domaine.
                 </p>
               </div>
               <div class="card-fields">
@@ -973,6 +812,20 @@
         Paramètres sauvegardés
       </div>
     </main>
+    <dialog id="reset-confirmation" class="reset-dialog" aria-labelledby="reset-title" aria-describedby="reset-description">
+      <h2 id="reset-title">Réinitialiser les réglages ?</h2>
+      <p id="reset-description">Les préférences retrouveront leurs valeurs initiales. Les thèmes personnels et les règles par domaine seront effacés.</p>
+      <ul class="reset-summary">
+        <li>Thèmes personnels <strong id="reset-theme-count">0</strong></li>
+        <li>Règles par domaine <strong id="reset-rule-count">0</strong></li>
+      </ul>
+      <p id="reset-export-status" class="hint" role="status"></p>
+      <div class="reset-actions">
+        <button type="button" id="cancel-reset" autofocus>Annuler</button>
+        <button type="button" id="export-before-reset">Exporter les réglages</button>
+        <button type="button" id="confirm-reset" class="danger-button">Confirmer la réinitialisation</button>
+      </div>
+    </dialog>
     <script src="settings.js">
     </script>
     <script src="popup.js">

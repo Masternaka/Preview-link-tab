@@ -1,5 +1,6 @@
 const form = document.querySelector("#settings-form");
 const resetButton = document.querySelector("#reset");
+const resetDialog = document.getElementById("reset-confirmation");
 const statusEl = document.querySelector("#status");
 const saveToast = document.querySelector("#save-toast");
 const backdropDraft = {
@@ -8,35 +9,38 @@ const backdropDraft = {
 };
 let backdropDraftMode = "dim";
 const themeColorRoles = PEEK_THEME_COLOR_ROLES;
+const THEME_COLOR_FIELDS = [...Object.keys(themeColorRoles), "customBackdropOpacity"];
 let savedThemesDraft = [];
+let themeEdit = null;
 let persistedSettings = null;
 let latestSettings = null;
 let mutationInFlight = false;
 const deferredSettingsChanges = [];
-let editingRuleDomain = null;
-let pendingDeletion = null;
+let deletedTheme = null;
 let pendingConflict = null;
 let undoDeletionTimer = 0;
-let activeSite = null;
-let activeSitePaused = false;
 const customThemeDraft = {};
 let displayedTheme = null;
 
 const SCALAR_SETTING_KEYS = Object.keys(PEEK_DEFAULT_SETTINGS)
-  .filter(key => !["savedThemes", "domainRules"].includes(key));
+  .filter(key => !["savedThemes", "domainRules", "domainList", "domainListMode",
+    "autoCompactFallback", "compactFallbackDomains"].includes(key));
 const RADIO_SETTING_KEYS = new Set(["size", "trigger", "animationSpeed", "backdropMode"]);
 const BOOLEAN_SETTING_KEYS = new Set(SCALAR_SETTING_KEYS
   .filter(key => typeof PEEK_DEFAULT_SETTINGS[key] === "boolean"));
-
-const RULE_MODE_LABELS = { overlay: "Aperçu intégré", compact: "Fenêtre compacte", blocked: "Désactivé" };
 
 loadSettings();
 initSectionNav();
 initColorPickers();
 initThemeLibrary();
-initSiteControls();
-initDomainRuleEditor();
 initSettingsSync();
+
+window.addEventListener("keydown", event => {
+  if (event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.keyCode === 229 || resetDialog.open) return;
+  event.preventDefault();
+  window.close();
+});
+
 document.getElementById("discard-changes")?.addEventListener("click", () => {
   if (!persistedSettings || mutationInFlight) return;
   clearDeletionUndo();
@@ -93,149 +97,6 @@ form.addEventListener("input", () => {
   showStatus("Modifications non sauvegardées");
 });
 
-function syncCurrentSiteRule() {
-  if (!activeSite) return;
-  const select = document.getElementById("current-site-mode");
-  select.value = parseDomainRules(form.elements.domainRules.value).find(rule => rule.domain === activeSite.hostname)?.mode || "default";
-  const rule = getDomainRule(activeSite.hostname, { domainRules: form.elements.domainRules.value });
-  const effective = document.getElementById("effective-site-rule");
-  if (effective) effective.textContent = rule
-    ? `Règle appliquée à la sauvegarde : ${RULE_MODE_LABELS[rule.mode]} (${rule.domain}${rule.domain !== activeSite.hostname ? ", héritée du domaine parent" : ""}).`
-    : "Aucune règle par domaine : les réglages généraux et les listes de sites s’appliquent.";
-}
-
-function initSiteControls() {
-  const button = document.getElementById("pause-site");
-  const status = document.getElementById("site-status");
-  const ruleButton = document.getElementById("save-site-rule");
-  if (!button || !chrome.tabs?.query || !chrome.runtime?.sendMessage) return;
-  const displayPause = () => {
-    button.textContent = activeSitePaused ? "Réactiver sur ce site" : "Mettre en pause sur ce site";
-    button.setAttribute("aria-pressed", String(activeSitePaused));
-  };
-  const disableSiteActions = message => {
-    activeSite = null;
-    activeSitePaused = false;
-    document.getElementById("current-site").textContent = "";
-    document.getElementById("effective-site-rule").textContent = "";
-    document.getElementById("current-site-mode").value = "default";
-    displayPause();
-    button.disabled = true;
-    ruleButton.disabled = true;
-    document.getElementById("current-site-mode").disabled = true;
-    status.textContent = message;
-  };
-  const closedTabs = new Set();
-  chrome.tabs.onRemoved?.addListener(tabId => {
-    closedTabs.add(tabId);
-    if (activeSite?.tabId === tabId) disableSiteActions("L’onglet d’origine a été fermé. Les réglages généraux restent disponibles.");
-  });
-  chrome.tabs.onUpdated?.addListener((tabId, change) => {
-    if (activeSite?.tabId === tabId && change.url && change.url !== activeSite.url) {
-      disableSiteActions("Le site d’origine a changé. Rouvrez les paramètres depuis cet onglet.");
-    }
-  });
-  const loadSite = tabs => {
-    if (chrome.runtime.lastError) { status.textContent = "Impossible de lire le site courant."; return; }
-    const tab = tabs[0];
-    if (closedTabs.has(tab?.id)) {
-      disableSiteActions("L’onglet d’origine a été fermé. Les réglages généraux restent disponibles.");
-      return;
-    }
-    try {
-      const url = new URL(tab?.url);
-      if (!["http:", "https:"].includes(url.protocol)) throw new Error();
-      activeSite = { tabId: tab.id, url: url.href, hostname: url.hostname };
-    } catch { status.textContent = "Disponible depuis une page web."; return; }
-    document.getElementById("current-site").textContent = activeSite.hostname;
-    ruleButton.disabled = false;
-    document.getElementById("current-site-mode").disabled = false;
-    syncCurrentSiteRule();
-    const source = activeSite;
-    chrome.runtime.sendMessage({ type: "GET_SITE_PAUSE", tabId: source.tabId }, response => {
-      if (activeSite !== source) return;
-      if (chrome.runtime.lastError || !response?.ok) {
-        if (/onglet|tab/i.test(response?.error || "")) {
-          disableSiteActions("L’onglet d’origine a été fermé. Les réglages généraux restent disponibles.");
-        } else {
-          status.textContent = "État de pause indisponible.";
-        }
-        return;
-      }
-      activeSitePaused = response.paused;
-      button.disabled = false;
-      displayPause();
-    });
-  };
-  const sourceTab = new URL(window.location.href).searchParams.get("sourceTabId");
-  if (sourceTab !== null && /^\d+$/.test(sourceTab)) {
-    // The active tab in this window is the settings page itself.
-    chrome.tabs.get(Number(sourceTab), tab => {
-      if (chrome.runtime.lastError || !tab) {
-        disableSiteActions("L’onglet d’origine a été fermé. Les réglages généraux restent disponibles.");
-        return;
-      }
-      loadSite([tab]);
-    });
-  } else {
-    chrome.tabs.query({ active: true, currentWindow: true }, loadSite);
-  }
-  button.addEventListener("click", () => {
-    if (!activeSite) return;
-    button.disabled = true;
-    const source = activeSite;
-    chrome.runtime.sendMessage({ type: "SET_SITE_PAUSE", tabId: source.tabId, paused: !activeSitePaused }, response => {
-      if (activeSite !== source) return;
-      button.disabled = false;
-      if (chrome.runtime.lastError || !response?.ok) {
-        if (/onglet|tab/i.test(response?.error || "")) {
-          disableSiteActions("L’onglet d’origine a été fermé. Les réglages généraux restent disponibles.");
-        } else {
-          status.textContent = "Impossible de modifier la pause. Réessayez.";
-        }
-        return;
-      }
-      activeSitePaused = response.paused;
-      displayPause();
-      status.textContent = activeSitePaused ? "Les déclencheurs sont en pause sur ce site." : "Les déclencheurs sont réactivés sur ce site.";
-    });
-  });
-  ruleButton.addEventListener("click", () => {
-    if (!activeSite || mutationInFlight || !persistedSettings) return;
-    ruleButton.disabled = true;
-    mutationInFlight = true;
-    const source = activeSite;
-    const reference = { ...persistedSettings, domainRules: setPeekDomainRule(persistedSettings.domainRules, source.hostname,
-      rulesByDomain(form.elements.domainRules.value).get(source.hostname) || "default") };
-    try {
-      chrome.runtime.sendMessage({ type: "SET_DOMAIN_RULE", tabId: source.tabId, url: source.url,
-        mode: document.getElementById("current-site-mode").value }, response => {
-        mutationInFlight = false;
-        if (activeSite !== source) { flushSettingsNotifications(); return; }
-        ruleButton.disabled = false;
-        if (chrome.runtime.lastError || !response?.ok) {
-          flushSettingsNotifications();
-          if (/onglet|tab/i.test(response?.error || "")) {
-            disableSiteActions("L’onglet d’origine a été fermé. Les réglages généraux restent disponibles.");
-          } else {
-            status.textContent = "Impossible de sauvegarder la règle.";
-          }
-          return;
-        }
-        reconcileSettings(cleanPeekSettings({ ...(latestSettings || persistedSettings), domainRules: response.domainRules }),
-          reference, { domainRules: [{ domain: source.hostname }] });
-        flushSettingsNotifications();
-        status.textContent = "Règle du site enregistrée.";
-      });
-    } catch {
-      mutationInFlight = false;
-      flushSettingsNotifications();
-      ruleButton.disabled = !activeSite;
-      status.textContent = "Impossible de sauvegarder la règle.";
-    }
-  });
-}
-
 function initSectionNav() {
   const buttons = [...document.querySelectorAll(".section-nav-btn")];
   buttons.forEach((btn, index) => {
@@ -287,7 +148,6 @@ function revealInvalidField(invalid) {
 
 function saveSettings() {
   if (mutationInFlight) return;
-  if (document.getElementById("rule-domain")?.value.trim() && !applyDomainRuleEdit()) return;
   if (!form.checkValidity()) {
     revealInvalidField(form.querySelector("input:invalid, select:invalid, textarea:invalid"));
     showStatus("Valeur invalide");
@@ -317,29 +177,8 @@ function sameSettingValue(left, right) {
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
-function rulesByDomain(value) {
-  return new Map(parseDomainRules(value).map(rule => [rule.domain, rule.mode]));
-}
-
 function themesById(value) {
   return new Map(value.map(item => [item.id, item]));
-}
-
-function mergeDomainRulesDraft(draft, previous, incoming) {
-  let merged = incoming;
-  const draftRules = rulesByDomain(draft);
-  const previousRules = rulesByDomain(previous);
-  for (const [domain, mode] of draftRules) {
-    if (previousRules.get(domain) !== mode) {
-      merged = setPeekDomainRule(merged, domain, mode);
-    }
-  }
-  for (const domain of previousRules.keys()) {
-    if (!draftRules.has(domain)) {
-      merged = setPeekDomainRule(merged, domain, "default");
-    }
-  }
-  return merged;
 }
 
 function mergeSavedThemesDraft(draft, previous, incoming) {
@@ -364,20 +203,6 @@ function buildSettingsMutation(draft, reference) {
     .filter(key => !sameSettingValue(draft[key], reference[key]))
     .map(key => ({ key, value: draft[key], expected: reference[key] }));
 
-  const domainRules = [];
-  const draftRules = rulesByDomain(draft.domainRules);
-  const referenceRules = rulesByDomain(reference.domainRules);
-  for (const [domain, mode] of draftRules) {
-    if (referenceRules.get(domain) !== mode) {
-      domainRules.push({ domain, mode, expected: referenceRules.has(domain) ? referenceRules.get(domain) : null });
-    }
-  }
-  for (const [domain, mode] of referenceRules) {
-    if (!draftRules.has(domain)) {
-      domainRules.push({ domain, mode: "default", expected: mode });
-    }
-  }
-
   const savedThemes = [];
   const draftThemes = themesById(draft.savedThemes);
   const referenceThemes = themesById(reference.savedThemes);
@@ -392,22 +217,17 @@ function buildSettingsMutation(draft, reference) {
     }
   }
 
-  return { scalars, domainRules, savedThemes };
+  return { scalars, savedThemes };
 }
 
 function hasMutation(mutation) {
-  return (mutation.scalars?.length || 0) + (mutation.domainRules?.length || 0) + (mutation.savedThemes?.length || 0) > 0;
+  return (mutation.scalars?.length || 0) + (mutation.savedThemes?.length || 0) > 0;
 }
 
 function refreshMutationExpectations(mutation, settings) {
-  const rules = rulesByDomain(settings.domainRules);
   const themes = themesById(settings.savedThemes);
   return {
     scalars: (mutation.scalars || []).map(change => ({ key: change.key, value: change.value, expected: settings[change.key] })),
-    domainRules: (mutation.domainRules || []).map(operation => ({
-      ...operation,
-      expected: rules.has(operation.domain) ? rules.get(operation.domain) : null
-    })),
     savedThemes: (mutation.savedThemes || []).map(operation => ({
       ...operation,
       // A restore must not overwrite a theme recreated elsewhere.
@@ -444,16 +264,10 @@ function reconcileSettings(next, reference = persistedSettings, acknowledge = nu
       baseline[key] = persistedSettings[key];
     }
   }
-  merged.domainRules = mergeDomainRulesDraft(draft.domainRules, reference.domainRules, next.domainRules);
   merged.savedThemes = mergeSavedThemesDraft(draft.savedThemes, reference.savedThemes, next.savedThemes);
-  baseline.domainRules = mergeDomainRulesDraft(persistedSettings.domainRules, draft.domainRules, next.domainRules);
   baseline.savedThemes = mergeSavedThemesDraft(persistedSettings.savedThemes, draft.savedThemes, next.savedThemes);
   if (acknowledge) {
     for (const change of acknowledge.scalars || []) baseline[change.key] = next[change.key];
-    for (const operation of acknowledge.domainRules || []) {
-      baseline.domainRules = setPeekDomainRule(baseline.domainRules, operation.domain,
-        rulesByDomain(next.domainRules).get(operation.domain) || "default");
-    }
     const themes = themesById(baseline.savedThemes);
     for (const operation of acknowledge.savedThemes || []) {
       const actual = themesById(next.savedThemes).get(operation.id);
@@ -492,10 +306,6 @@ function mutateSettings(mutation, onSuccess, retry = null) {
   const reference = { ...persistedSettings };
   if (mutation.replace) Object.assign(reference, submitted);
   for (const change of mutation.scalars || []) reference[change.key] = submitted[change.key];
-  if (mutation.domainRules?.length) {
-    for (const operation of mutation.domainRules) reference.domainRules = setPeekDomainRule(reference.domainRules,
-      operation.domain, rulesByDomain(submitted.domainRules).get(operation.domain) || "default");
-  }
   if (mutation.savedThemes?.length) {
     const themes = themesById(reference.savedThemes);
     for (const operation of mutation.savedThemes) {
@@ -518,7 +328,11 @@ function mutateSettings(mutation, onSuccess, retry = null) {
         pendingConflict = { mutation, onSuccess, retry };
         const notice = document.getElementById("conflict-notice");
         const message = document.getElementById("conflict-message");
+        const reapply = document.getElementById("reapply-settings");
         if (message) message.textContent = describeConflict(response.conflict);
+        if (reapply) reapply.textContent = response.conflict.kind === "replace"
+          ? "Revoir la réinitialisation"
+          : "Réappliquer mes modifications";
         if (notice) notice.hidden = false;
         showStatus("Conflit : des réglages ont changé dans une autre fenêtre.");
         return;
@@ -535,8 +349,8 @@ function mutateSettings(mutation, onSuccess, retry = null) {
 }
 
 function describeConflict(conflict) {
-  if (conflict?.kind === "domainRule") {
-    return `La règle de ${conflict.key} a changé dans une autre fenêtre.`;
+  if (conflict?.kind === "replace") {
+    return "Les réglages ont changé depuis l’ouverture de la confirmation. Vérifiez-les avant de réinitialiser.";
   }
   if (conflict?.kind === "theme") {
     return `Le thème « ${conflict.key} » a changé dans une autre fenêtre.`;
@@ -569,11 +383,37 @@ function initSettingsSync() {
   });
 }
 
-resetButton.addEventListener("click", () => {
-  storeSettings(PEEK_DEFAULT_SETTINGS, () => {
+let resetSnapshot = null;
+
+function openResetConfirmation() {
+  if (mutationInFlight || resetDialog.open) return;
+  if (!latestSettings) {
+    showStatus("Impossible de lire les réglages actuels. Rouvrez les paramètres.");
+    return;
+  }
+  resetSnapshot = latestSettings;
+  document.getElementById("reset-theme-count").textContent = String(resetSnapshot.savedThemes.length);
+  document.getElementById("reset-rule-count").textContent = String(parseDomainRules(resetSnapshot.domainRules).length);
+  document.getElementById("reset-export-status").textContent = "";
+  resetDialog.showModal();
+}
+
+resetButton.addEventListener("click", openResetConfirmation);
+document.getElementById("cancel-reset").addEventListener("click", () => resetDialog.close());
+document.getElementById("export-before-reset").addEventListener("click", () => {
+  exportSettings(message => {
+    if (resetDialog.open) document.getElementById("reset-export-status").textContent = message;
+  });
+});
+document.getElementById("confirm-reset").addEventListener("click", () => {
+  if (!resetDialog.open || !resetSnapshot || mutationInFlight) return;
+  const expectedReplace = resetSnapshot;
+  resetDialog.close();
+  resetSnapshot = null;
+  mutateSettings({ replace: PEEK_DEFAULT_SETTINGS, expectedReplace }, () => {
     clearDeletionUndo();
     showSettingsSaveResult("Paramètres réinitialisés");
-  });
+  }, openResetConfirmation);
 });
 
 function loadSettings() {
@@ -604,6 +444,7 @@ function getFormSettings() {
   updateThemeColors();
   rememberCustomTheme();
   return cleanPeekSettings({
+    ...latestSettings,
     openMode: form.elements.openMode.value,
     size: getRadioValue("size"),
     customWidth: form.elements.customWidth.value,
@@ -630,16 +471,11 @@ function getFormSettings() {
     backdropMode: getRadioValue("backdropMode") || "dim",
     backdropOpacity: backdropDraft.dim,
     backdropBlur: backdropDraft.blur,
-    domainListMode: form.elements.domainListMode.value,
-    domainList: form.elements.domainList.value,
-    domainRules: form.elements.domainRules.value,
     middleClick: form.elements.middleClick.checked,
     closeOutside: form.elements.closeOutside.checked,
     closeWithEsc: form.elements.closeWithEsc.checked,
     dimBackdrop: true,
-    closeAfterOpen: form.elements.closeAfterOpen.checked,
-    autoCompactFallback: form.elements.autoCompactFallback.checked,
-    compactFallbackDomains: form.elements.compactFallbackDomains.value
+    closeAfterOpen: form.elements.closeAfterOpen.checked
   });
 }
 
@@ -648,6 +484,7 @@ function setFormSettings(settings, preserveEditors = false) {
   const oldSelection = form.elements.theme.value;
   const oldName = savedThemesDraft.find(item => `saved:${item.id}` === oldSelection)?.name || "";
   const preserveName = preserveEditors && (themeName !== oldName);
+  if (!preserveEditors) themeEdit = null;
   const clean = cleanPeekSettings(settings);
   setRadioValue("size", clean.size);
   form.elements.openMode.value = clean.openMode;
@@ -690,35 +527,34 @@ function setFormSettings(settings, preserveEditors = false) {
   }
   if (valueEl) valueEl.textContent = `${intensity}%`;
 
-  form.elements.domainListMode.value = clean.domainListMode;
-  form.elements.domainList.value = clean.domainList;
-  form.elements.domainRules.value = clean.domainRules;
   form.elements.middleClick.checked = clean.middleClick;
   form.elements.closeOutside.checked = clean.closeOutside;
   form.elements.closeWithEsc.checked = clean.closeWithEsc;
   form.elements.closeAfterOpen.checked = clean.closeAfterOpen;
-  form.elements.autoCompactFallback.checked = clean.autoCompactFallback;
-  form.elements.compactFallbackDomains.value = clean.compactFallbackDomains;
   displayedTheme = null;
   updateThemeColors();
   updateAdvancedGroups();
   updateColorSwatches();
   updateThemeLibraryControls();
   updateAppearancePreview();
-  renderDomainRules();
-  if (!preserveEditors) resetRuleEditor();
   if (preserveName && themeName !== undefined) document.getElementById("theme-name").value = themeName;
-  syncCurrentSiteRule();
 }
 
 function rememberCustomTheme() {
-  if (displayedTheme !== "custom") return;
-  for (const key of [...Object.keys(themeColorRoles), "customBackdropOpacity"]) {
-    customThemeDraft[key] = form.elements[key].value;
-  }
+  if (!themeEdit && displayedTheme === "custom") Object.assign(customThemeDraft, readThemeColors());
+}
+
+function readThemeColors() {
+  return Object.fromEntries(THEME_COLOR_FIELDS.map(key => [key, form.elements[key].value]));
+}
+
+function openThemeColors() {
+  const details = document.querySelector(".color-group")?.closest?.("details");
+  if (details) details.open = true;
 }
 
 function updateThemeColors() {
+  if (themeEdit) return;
   const theme = form.elements.theme.value;
   rememberCustomTheme();
   if (theme === "custom") {
@@ -740,10 +576,7 @@ function updateThemeColors() {
   const changed = displayedTheme !== theme;
   displayedTheme = theme;
   if (changed) updateThemeLibraryControls();
-  if (changed && theme === "custom") {
-    const colorsSection = document.querySelector(".color-group")?.closest?.("details");
-    if (colorsSection) colorsSection.open = true;
-  }
+  if (changed && theme === "custom") openThemeColors();
 }
 
 function selectedThemeColors() {
@@ -760,16 +593,61 @@ function selectedThemeColors() {
 
 function updateThemeLibraryControls() {
   const saved = savedThemesDraft.find(item => `saved:${item.id}` === form.elements.theme.value);
+  const editing = Boolean(themeEdit);
+  form.elements.theme.disabled = editing;
   const name = document.getElementById("theme-name");
-  if (name) name.value = saved?.name || "";
+  if (name && !editing) name.value = saved?.name || "";
+  const edit = document.getElementById("edit-theme");
+  if (edit) edit.disabled = !saved || editing;
+  const save = document.getElementById("save-theme");
+  if (save) save.textContent = editing ? "Enregistrer les modifications" : "Enregistrer ce thème";
+  const cancel = document.getElementById("cancel-theme-edit");
+  if (cancel) cancel.hidden = !editing;
+  const hint = document.getElementById("theme-library-hint");
+  if (hint) hint.textContent = editing
+    ? "Modifiez le nom et les couleurs, puis enregistrez les modifications."
+    : "Un nom existant remplace sa palette.";
   const remove = document.getElementById("delete-theme");
-  if (remove) remove.disabled = !saved;
+  if (remove) remove.disabled = !saved || editing;
   const copy = document.getElementById("copy-theme");
-  if (copy) copy.disabled = form.elements.theme.value === "custom";
+  if (copy) copy.disabled = form.elements.theme.value === "custom" || editing;
+}
+
+function finishThemeEdit() {
+  themeEdit = null;
+  displayedTheme = null;
+  updateThemeColors();
+  updateAdvancedGroups();
+  updateColorSwatches();
+  updateAppearancePreview();
+  const edit = document.getElementById("edit-theme");
+  (edit && !edit.disabled ? edit : form.elements.theme).focus();
 }
 
 function initThemeLibrary() {
+  const editButton = document.getElementById("edit-theme");
+  const nameField = document.getElementById("theme-name");
+  editButton?.addEventListener("click", () => {
+    if (mutationInFlight || themeEdit) return;
+    const saved = savedThemesDraft.find(item => `saved:${item.id}` === form.elements.theme.value);
+    if (!saved) return;
+    themeEdit = saved;
+    nameField.value = saved.name;
+    openThemeColors();
+    updateThemeLibraryControls();
+    updateAdvancedGroups();
+    updateColorSwatches();
+    updateAppearancePreview();
+    form.elements.customAccent.focus();
+  });
+  document.getElementById("cancel-theme-edit")?.addEventListener("click", () => {
+    if (mutationInFlight || !themeEdit) return;
+    if (pendingConflict?.mutation.savedThemes?.some(operation => operation.id === themeEdit.id)) clearConflictNotice();
+    finishThemeEdit();
+    showStatus("Modification du thème annulée.");
+  });
   document.getElementById("copy-theme")?.addEventListener("click", () => {
+    if (themeEdit) return;
     Object.assign(customThemeDraft, selectedThemeColors());
     displayedTheme = null;
     form.elements.theme.value = "custom";
@@ -781,9 +659,40 @@ function initThemeLibrary() {
   });
   const saveTheme = () => {
     if (mutationInFlight) return;
-    const name = document.getElementById("theme-name").value.trim();
+    const submittedName = nameField.value;
+    const name = submittedName.trim();
     if (!name) { showStatus("Donnez un nom au thème."); return; }
     if (!form.checkValidity()) { showStatus("Corrigez les valeurs invalides."); return; }
+    if (themeEdit) {
+      const reference = themeEdit;
+      if (savedThemesDraft.some(item => item.id !== reference.id && item.name.toLocaleLowerCase() === name.toLocaleLowerCase())) {
+        showStatus("Un autre thème porte déjà ce nom.");
+        return;
+      }
+      const colors = readThemeColors();
+      if (Object.values(colors).some(value => String(value).trim() === "")) {
+        showStatus("Renseignez toutes les couleurs et l’opacité du thème.");
+        return;
+      }
+      const [entry] = cleanPeekSavedThemes([{ id: reference.id, name, colors }]);
+      if (!entry) { showStatus("Thème invalide."); return; }
+      mutateSettings({ savedThemes: [{ id: reference.id, theme: entry, expected: reference }] }, () => {
+        if (themeEdit !== reference) return;
+        if (nameField.value === submittedName && sameSettingValue(readThemeColors(), colors)) {
+          finishThemeEdit();
+          showStatus("Thème modifié.");
+        } else {
+          themeEdit = entry;
+          showStatus("Thème enregistré. Des modifications restent à enregistrer.");
+        }
+      }, () => {
+        const latest = latestSettings.savedThemes.find(item => item.id === reference.id);
+        if (!latest) { showStatus("Ce thème a été supprimé dans une autre fenêtre."); return; }
+        themeEdit = latest;
+        saveTheme();
+      });
+      return;
+    }
     const existing = savedThemesDraft.find(item => item.name.toLocaleLowerCase() === name.toLocaleLowerCase());
     if (!existing && savedThemesDraft.length >= 50) { showStatus("Maximum 50 thèmes personnels."); return; }
     const [entry] = cleanPeekSavedThemes([{
@@ -800,13 +709,14 @@ function initThemeLibrary() {
   };
   document.getElementById("save-theme")?.addEventListener("click", saveTheme);
   document.getElementById("delete-theme")?.addEventListener("click", () => {
+    if (themeEdit) return;
     const id = form.elements.theme.value;
     const saved = savedThemesDraft.find(item => `saved:${item.id}` === id);
     if (!saved) return;
     const reference = persistedSettings?.savedThemes.find(item => item.id === saved.id) || null;
     const scalars = [
       { key: "theme", value: "custom", expected: persistedSettings?.theme },
-      ...[...Object.keys(themeColorRoles), "customBackdropOpacity"].map(key => ({
+      ...THEME_COLOR_FIELDS.map(key => ({
         key, value: saved.colors[key], expected: persistedSettings?.[key]
       }))
     ];
@@ -814,7 +724,7 @@ function initThemeLibrary() {
       scalars,
       savedThemes: [{ id: saved.id, theme: null, expected: reference }]
     }, () => {
-      offerDeletionUndo({ type: "theme", saved }, "Thème supprimé.");
+      offerDeletionUndo(saved);
       showStatus("Thème supprimé. Ses couleurs restent dans Personnalisé.");
     });
   });
@@ -833,7 +743,8 @@ function updateAppearancePreview() {
   const preview = document.getElementById("theme-preview");
   if (!preview) return;
   const settings = getFormSettings();
-  applyPeekTheme(preview, settings.theme, settings);
+  if (themeEdit) applyPeekTheme(preview, "custom", { ...settings, ...readThemeColors() });
+  else applyPeekTheme(preview, settings.theme, settings);
   preview.dataset.size = settings.size;
   preview.dataset.frameStyle = settings.frameStyle;
   preview.dataset.panelShadow = settings.panelShadow;
@@ -859,7 +770,7 @@ function updateAdvancedGroups() {
     } else if (form.elements[controllerName]) {
       controllerValue = form.elements[controllerName].value;
     }
-    const isEnabled = controllerValue === group.dataset.enabledValue;
+    const isEnabled = controllerValue === group.dataset.enabledValue || (controllerName === "theme" && Boolean(themeEdit));
     group.dataset.active = String(isEnabled);
     group.disabled = !isEnabled;
   });
@@ -939,10 +850,9 @@ function showStatus(text) {
 function showSettingsSaveResult(message, notify = false) {
   const draft = getFormSettings();
   const selectedName = savedThemesDraft.find(item => `saved:${item.id}` === draft.theme)?.name || "";
-  const pendingRule = document.getElementById("rule-domain")?.value.trim();
   const pendingName = (document.getElementById("theme-name")?.value || "") !== selectedName;
   if (hasMutation(buildSettingsMutation(draft, latestSettings || persistedSettings)) ||
-      pendingRule || pendingName || !form.checkValidity()) {
+      themeEdit || pendingName || !form.checkValidity()) {
     saveToast.classList.remove("save-toast-visible");
     showStatus("Sauvegarde terminée ; des modifications restent à sauvegarder.");
     return;
@@ -964,9 +874,14 @@ const exportButton = document.querySelector("#export-settings");
 const importButton = document.querySelector("#import-settings");
 const importFileInput = document.querySelector("#import-file");
 
-if (exportButton && importButton && importFileInput) {
-  exportButton.addEventListener("click", () => {
+function exportSettings(report = showStatus) {
+  const failed = () => report("Impossible de lire les réglages enregistrés. Réessayez l’export.");
+  try {
     chrome.storage.local.get(PEEK_DEFAULT_SETTINGS, settings => {
+      if (chrome.runtime.lastError || !settings || typeof settings !== "object" || Array.isArray(settings)) {
+        failed();
+        return;
+      }
       const clean = cleanPeekSettings(settings);
       const dataStr = "data:text/json;charset=utf-8," + encodeURIComponent(JSON.stringify(clean, null, 2));
       const downloadAnchor = document.createElement("a");
@@ -975,10 +890,16 @@ if (exportButton && importButton && importFileInput) {
       document.body.appendChild(downloadAnchor);
       downloadAnchor.click();
       downloadAnchor.remove();
-      showStatus("Exporté");
+      report("Exporté");
     });
-  });
+  } catch {
+    failed();
+  }
+}
 
+exportButton?.addEventListener("click", () => exportSettings());
+
+if (importButton && importFileInput) {
   importButton.addEventListener("click", () => {
     importFileInput.click();
   });
@@ -997,9 +918,12 @@ if (exportButton && importButton && importFileInput) {
     reader.onload = e => {
       try {
         const cleaned = parsePeekSettingsImport(e.target.result);
-        storeSettings(cleaned, () => {
+        storeSettings(cleaned, saved => {
           clearDeletionUndo();
-          showSettingsSaveResult("Importé !", true);
+          const emptyAllowlist = saved.domainListMode === "whitelist" && !parseDomainList(saved.domainList).length;
+          showSettingsSaveResult(emptyAllowlist
+            ? "Importé. La liste d’autorisation est vide. L’aperçu dépend des règles explicites."
+            : "Importé !", true);
         });
       } catch (err) {
         showStatus("Fichier invalide");
@@ -1016,133 +940,24 @@ if (exportButton && importButton && importFileInput) {
   });
 }
 
-function resetRuleEditor() {
-  editingRuleDomain = null;
-  const domain = document.getElementById("rule-domain");
-  if (!domain) return;
-  domain.value = "";
-  domain.removeAttribute?.("aria-invalid");
-  document.getElementById("rule-mode").value = "overlay";
-  document.getElementById("add-domain-rule").textContent = "Ajouter la règle";
-  document.getElementById("cancel-rule-edit").hidden = true;
-  document.getElementById("rule-error").textContent = "";
-}
-
-function renderDomainRules() {
-  const list = document.getElementById("domain-rules-list");
-  if (!list) return;
-  list.replaceChildren();
-  const rules = parseDomainRules(form.elements.domainRules.value);
-  if (!rules.length) {
-    const empty = document.createElement("p");
-    empty.className = "hint";
-    empty.textContent = "Aucune règle par site.";
-    list.appendChild(empty);
-  }
-  for (const rule of rules) {
-    const row = document.createElement("div");
-    row.className = "domain-rule-row";
-    const description = document.createElement("span");
-    description.textContent = `${rule.domain} — ${RULE_MODE_LABELS[rule.mode]}`;
-    row.appendChild(description);
-    for (const action of ["Modifier", "Supprimer"]) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.textContent = action;
-      button.setAttribute("aria-label", `${action} la règle de ${rule.domain}`);
-      button.addEventListener("click", () => {
-        if (action === "Modifier") {
-          editingRuleDomain = rule.domain;
-          document.getElementById("rule-domain").value = rule.domain;
-          document.getElementById("rule-mode").value = rule.mode;
-          document.getElementById("add-domain-rule").textContent = "Appliquer la modification";
-          document.getElementById("cancel-rule-edit").hidden = false;
-          document.getElementById("rule-error").textContent = "";
-          document.getElementById("rule-domain").focus?.();
-        } else {
-          const removed = parseDomainRules(form.elements.domainRules.value).filter(item => item.domain === rule.domain);
-          form.elements.domainRules.value = setPeekDomainRule(form.elements.domainRules.value, rule.domain, "default");
-          offerDeletionUndo({ type: "rule", removed }, `Règle de ${rule.domain} supprimée.`);
-          resetRuleEditor();
-          renderDomainRules();
-          syncCurrentSiteRule();
-          showStatus("Règle supprimée. Modifications non sauvegardées.");
-        }
-      });
-      row.appendChild(button);
-    }
-    list.appendChild(row);
-  }
-}
-
-function applyDomainRuleEdit() {
-  const input = document.getElementById("rule-domain");
-  const domain = normalizeDomainEntry(input.value);
-  const error = document.getElementById("rule-error");
-  const invalid = message => {
-    error.textContent = message;
-    input.setAttribute("aria-invalid", "true");
-    revealInvalidField(input);
-  };
-  if (!domain || domain.length > 253 || !domain.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label))) {
-    invalid("Saisissez un domaine ou une URL valide, par exemple exemple.com.");
-    return false;
-  }
-  const rules = parseDomainRules(form.elements.domainRules.value);
-  if (rules.some(rule => rule.domain === domain && domain !== editingRuleDomain)) {
-    invalid("Une règle existe déjà pour ce domaine. Utilisez Modifier.");
-    return false;
-  }
-  let value = form.elements.domainRules.value;
-  if (editingRuleDomain && editingRuleDomain !== domain) value = setPeekDomainRule(value, editingRuleDomain, "default");
-  form.elements.domainRules.value = setPeekDomainRule(value, domain, document.getElementById("rule-mode").value);
-  resetRuleEditor();
-  renderDomainRules();
-  syncCurrentSiteRule();
-  showStatus("Modifications non sauvegardées");
-  return true;
-}
-
-function initDomainRuleEditor() {
-  document.getElementById("add-domain-rule")?.addEventListener("click", applyDomainRuleEdit);
-  document.getElementById("cancel-rule-edit")?.addEventListener("click", resetRuleEditor);
-  document.getElementById("rule-domain")?.addEventListener("keydown", event => {
-    if (event.key === "Enter") { event.preventDefault(); applyDomainRuleEdit(); }
-  });
-}
-
 function clearDeletionUndo() {
-  pendingDeletion = null;
+  deletedTheme = null;
   window.clearTimeout(undoDeletionTimer);
   const notice = document.getElementById("undo-notice");
   if (notice) notice.hidden = true;
 }
 
-function offerDeletionUndo(deletion, message) {
+function offerDeletionUndo(theme) {
   clearDeletionUndo();
-  pendingDeletion = deletion;
-  document.getElementById("undo-message").textContent = message;
+  deletedTheme = theme;
+  document.getElementById("undo-message").textContent = "Thème supprimé.";
   document.getElementById("undo-notice").hidden = false;
   undoDeletionTimer = window.setTimeout(clearDeletionUndo, 10000);
 }
 
 document.getElementById("undo-delete")?.addEventListener("click", () => {
-  const deletion = pendingDeletion;
-  if (!deletion) return;
-  if (deletion.type === "rule") {
-    const domain = deletion.removed[0].domain;
-    if (parseDomainRules(form.elements.domainRules.value).some(rule => rule.domain === domain)) {
-      showStatus("Une nouvelle règle existe pour ce domaine. Elle est conservée.");
-      return;
-    }
-    form.elements.domainRules.value = [form.elements.domainRules.value, ...deletion.removed.map(rule => `${rule.domain} = ${rule.mode}`)].filter(Boolean).join("\n");
-    clearDeletionUndo();
-    renderDomainRules();
-    syncCurrentSiteRule();
-    showStatus("Règle rétablie. Modifications non sauvegardées.");
-    return;
-  }
-  const saved = deletion.saved;
+  const saved = deletedTheme;
+  if (!saved) return;
   if (savedThemesDraft.length >= 50 || savedThemesDraft.some(item => item.id === saved.id || item.name.toLocaleLowerCase() === saved.name.toLocaleLowerCase())) {
     showStatus("Un thème du même nom existe déjà ou la bibliothèque est pleine.");
     return;

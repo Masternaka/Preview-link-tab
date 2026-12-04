@@ -37,7 +37,8 @@ html:has(> #peek-preview-extension-root.peek-visible) {
   --peek-speed: 300ms;
 }
 
-#peek-preview-notice {
+#peek-preview-notice,
+#peek-preview-extension-root .peek-copy-notice:has(.peek-copy-status:not(:empty)) {
   position: fixed;
   bottom: 24px;
   left: 50%;
@@ -50,6 +51,26 @@ html:has(> #peek-preview-extension-root.peek-visible) {
   color: #ffffff;
   box-shadow: 0 4px 20px #0004;
   font: 14px/1.5 system-ui, sans-serif;
+}
+
+#peek-preview-extension-root .peek-copy-notice:has(.peek-copy-status:not(:empty)) {
+  align-items: center;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  pointer-events: auto;
+  width: max-content;
+}
+
+#peek-preview-extension-root .peek-copy-manual {
+  height: auto;
+  min-height: 30px;
+  padding: 5px 9px;
+  width: auto;
+}
+
+#peek-preview-extension-root .peek-copy-manual[hidden] {
+  display: none;
 }
 
 #peek-preview-extension-root,
@@ -971,7 +992,7 @@ html:has(> #peek-preview-extension-root.peek-visible) {
 #peek-preview-extension-root .peek-site-status { color: var(--peek-muted); font-size: 12px; }
 #peek-preview-extension-root.peek-settings-open .peek-settings { max-height: 65%; overflow: auto; flex-shrink: 0; }
 
-/* The dialog receives programmatic focus; keyboard controls retain their own ring. */
+/* The preview panel receives programmatic focus; keyboard controls keep their own ring. */
 #peek-preview-extension-root .peek-panel:focus { outline: none; }
 #peek-preview-extension-root :is(button, input, textarea, select, summary, a[href]):focus-visible {
   outline: 2px solid var(--peek-accent);

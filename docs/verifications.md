@@ -1,5 +1,262 @@
 # Vérifications
 
+## Version locale 1.0.2 — 4 décembre 2026
+
+- `npm test` réussit avec 199 tests sous Node.js 24.14.0. `npm run build`
+  et `npm run package` génèrent les dossiers chargeables et les deux
+  ZIP 1.0.2. Les contrôles d’intégrité et des empreintes SHA-256 réussissent.
+- Le lint du build Firefox 1.0.2 relève deux avertissements connus et
+  aucune erreur. Les contrôles GitHub Actions et la signature Firefox
+  restent en attente.
+- Les deux ZIP décompressés ont été chargés dans Chrome 158.0.8127.108
+  et Firefox 161.0.1 avec des profils temporaires. Les essais de l’aperçu,
+  du retour du focus, du refus d’iframe, de l’exclusion d’hôte et de
+  l’annulation de la réinitialisation réussissent dans les deux navigateurs.
+  Chrome confirme aussi la fenêtre compacte et la sauvegarde de deux
+  préférences indépendantes. Firefox confirme les paramètres ouverts
+  depuis un onglet privé.
+
+## Mode privé, conflits et reprise du worker dans Chrome — 4 décembre 2026
+
+L’extension locale 1.0.1 a été chargée sur macOS dans des profils
+temporaires de Chrome 158.0.8127.108 et, pour le premier essai privé,
+de Chrome for Testing 156.0.8078.4. Les essais utilisaient des pages
+locales et les API d’extension de production.
+
+| Parcours | Résultat observé |
+| --- | --- |
+| Paramètres depuis Chrome privé | Dans les deux versions, l’action de l’extension déclenchée depuis un onglet privé ouvre le formulaire dans une fenêtre normale et conserve l’identifiant de l’onglet privé source. |
+| Conflit sur la position | Dans Chrome 158, deux fenêtres choisissent des positions différentes. La seconde sauvegarde affiche le conflit, conserve le brouillon et laisse la première valeur en place. **Réappliquer mes modifications** sauvegarde le brouillon et actualise l’autre fenêtre. |
+| Déplacement et redimensionnement | Dans Chrome 158, le glisser du panneau et les poignées de bord changent sa position et ses dimensions. Les dimensions manuelles sont enregistrées. Après passage de 1 040 × 760 à 520 × 640, le panneau et sa barre d’actions restent dans la zone visible. |
+| Reprise du worker | Dans Chrome 158, le worker est arrêté depuis la page interne de Chrome. La navigation dans une fenêtre compacte déjà ouverte le relance, puis Échap ferme encore la fenêtre compacte. |
+
+Le test de reprise couvre un arrêt explicite du worker et une navigation
+compacte. Les essais au lecteur d’écran, la fermeture d’une fenêtre
+compacte privée et la validation de GitHub Actions restent à effectuer.
+
+## Extensions chargées dans Chrome et Firefox — 4 décembre 2026
+
+Les builds locaux 1.0.1 ont été chargés dans Chrome 158.0.8127.108 et
+Firefox 161.0.1 sur macOS, dans des profils temporaires. Les pages de test
+étaient servies sur la boucle locale. Les navigateurs exécutaient les
+manifestes et les API d’extension de production.
+
+| Parcours | Résultat observé |
+| --- | --- |
+| Aperçu intégré et focus | Dans les deux navigateurs, Alt + clic ouvre la page dans l’iframe, Échap ferme l’aperçu et le focus revient au lien. Le contenu et la barre d’actions sont visibles dans les captures. |
+| Refus d’intégration et exclusion | Dans les deux navigateurs, une réponse `X-Frame-Options: DENY` affiche les alternatives. Une fois l’hôte ajouté à la liste d’exclusion, l’extension laisse le clic suivre son comportement natif. |
+| Réinitialisation | Dans les deux navigateurs, le formulaire ouvre la confirmation. Échap ferme le dialogue et rend le focus au bouton de réinitialisation. |
+| Navigation et fenêtre compacte | Dans Chrome, une redirection est suivie à l’ouverture d’un nouvel onglet. Échap depuis une iframe ferme la fenêtre compacte et l’aperçu d’origine reste ouvert avec l’option de fermeture désactivée. |
+| Paramètres concurrents | Dans Chrome, deux fenêtres sauvegardent chacune une préférence différente et les deux valeurs sont conservées. |
+| Paramètres depuis une fenêtre privée | Dans Firefox, l’appel au gestionnaire des paramètres depuis un onglet de test privé ouvre une fenêtre de paramètres privée et conserve l’identifiant de l’onglet source. |
+
+La première tentative dans Chrome privé s’arrêtait avant l’appel au
+gestionnaire de l’extension. Le parcours a depuis été confirmé dans
+[l’essai complémentaire](#mode-privé-conflits-et-reprise-du-worker-dans-chrome--4-décembre-2026).
+
+Le refus d’iframe attendu est journalisé par Firefox. Aucun autre message
+d’erreur JavaScript n’a été relevé dans le scénario Firefox.
+
+## Reprise des archives et mutations par lot — 4 décembre 2026
+
+- Les 199 tests Node.js réussissent. Ils couvrent un échec pendant le
+  remplacement des empreintes, un arrêt brutal après le premier ZIP, la
+  restauration au lancement suivant et le refus d’une publication concurrente.
+- Un test sur 1 000 règles contrôle le nombre d’analyses d’URL pour détecter
+  tout nouveau parcours répété. Les scénarios vérifient aussi l’ordre des
+  règles, les notes importées et les conflits sur la référence initiale.
+- Les builds Chrome et Firefox, l’intégrité des ZIP et leurs empreintes ont
+  été vérifiés dans un dossier temporaire. Le lint Firefox relève deux
+  avertissements connus et aucune erreur. Les essais avec les extensions
+  chargées restent à faire.
+
+## Audit des dépendances de CI — 4 décembre 2026
+
+- L’audit npm du verrouillage passe de trois dépendances signalées à zéro.
+  Le verrouillage passe à `cross-spawn` 7.1.2, `fast-uri` 3.1.9 et
+  `node-forge` 1.4.4. `npm ci` réussit dans un dossier temporaire.
+- Le workflow vérifie le verrouillage avant l’installation. Le YAML a été
+  validé localement. L’exécution du workflow sur GitHub reste à vérifier.
+- Les 194 tests Node.js réussissent. Les deux builds et les empreintes des ZIP
+  ont été vérifiés. Le lint Firefox relève deux avertissements connus et aucune
+  erreur. Le scénario Playwright sous Chrome réussit avec les outils installés
+  dans le dossier temporaire et des API d’extension simulées. Les essais avec
+  les extensions chargées restent à faire.
+
+## Confirmation de réinitialisation — 4 décembre 2026
+
+- Les 194 tests Node.js réussissent. Ils couvrent le décompte des thèmes et
+  des règles, l’export, l’annulation, la confirmation et le refus d’écraser
+  des réglages modifiés pendant que le dialogue était ouvert.
+- Les builds Chrome et Firefox et les empreintes SHA-256 des deux ZIP ont
+  été vérifiés dans un dossier temporaire. Le lint Firefox relève deux
+  avertissements connus et aucune erreur.
+- Le test Playwright sous Chrome avec API d’extension simulées vérifie le
+  téléchargement de la sauvegarde, l’annulation avec Échap, le retour du
+  focus au bouton de réinitialisation et la suppression du thème après
+  confirmation. Les essais avec les extensions chargées restent à faire.
+
+## Retour de copie de l’URL — 4 décembre 2026
+
+- Les 192 tests Node.js réussissent. Les tests ajoutés couvrent le
+  presse-papiers indisponible ou refusé, le résultat de la copie et une
+  réponse retardée après navigation vers un autre lien.
+- Le scénario Chromium simule un refus d’écriture et vérifie le message
+  dans le dialogue, l’adresse proposée dans la boîte de dialogue native et
+  la confirmation d’une copie réussie.
+- Les builds Chrome et Firefox et les empreintes des deux ZIP ont été
+  vérifiés dans un dossier temporaire. Le lint Firefox relève les deux
+  avertissements connus et aucune erreur. Les essais avec les extensions
+  chargées restent à faire.
+
+## Commandes dans le dialogue d’aperçu — 4 décembre 2026
+
+- Les 190 tests Node.js réussissent. Les builds Chrome et Firefox et les
+  empreintes de leurs ZIP sont vérifiés. Le lint Firefox signale les deux
+  avertissements connus et aucune erreur.
+- Playwright sous Chrome avec API d’extension simulées retrouve l’iframe
+  et les boutons Paramètres, Nouvel onglet et Fermer dans le dialogue
+  modal. Une touche Tab depuis l’iframe atteint la barre d’actions. À la
+  fermeture, le focus revient au lien d’origine.
+- Les essais avec les extensions chargées et un lecteur d’écran restent à faire.
+
+## Fermeture après passage en fenêtre compacte — 4 décembre 2026
+
+- Les 190 tests Node.js réussissent. Le scénario ajouté vérifie que l’aperçu
+  reste visible et qu’aucune transition de sortie ne démarre quand la
+  fermeture est désactivée.
+- Playwright sous Chrome avec API d’extension simulées vérifie la fermeture
+  après confirmation depuis la barre d’outils et la conservation de l’aperçu
+  depuis le bouton de secours lorsque l’option est désactivée. Le contrôle
+  couvre aussi la fermeture immédiate avec **Nouvel onglet**.
+- Les builds Chrome et Firefox et les empreintes des deux ZIP ont été
+  vérifiés dans un dossier temporaire. Le lint Firefox relève les deux
+  avertissements connus et aucune erreur. Les essais avec les extensions
+  chargées restent à faire.
+
+## Échap depuis une iframe compacte — 4 décembre 2026
+
+- Les 189 tests Node.js réussissent. Ils couvrent le relais dans le même
+  onglet, la vérification de la fenêtre à fermer, la préférence Échap, la
+  composition de texte et la distinction entre une iframe ordinaire et
+  l’iframe de l’aperçu intégré.
+- Le contrôle Playwright sous Chrome avec API d’extension simulées confirme
+  qu’une pression réelle sur Échap produit la demande de fermeture depuis
+  le document principal et depuis une iframe de la fenêtre compacte.
+- Les builds Chrome et Firefox et les empreintes des deux ZIP ont été
+  vérifiés dans un dossier temporaire. Le lint Firefox relève les deux
+  avertissements connus et aucune erreur. Les essais avec les extensions
+  chargées restent à effectuer.
+
+## Noms d’hôte avec un point final — 4 décembre 2026
+
+- Les 185 tests Node.js réussissent. Les nouveaux scénarios couvrent les
+  règles exactes et héritées, les listes d’exclusion et d’autorisation, le
+  repli compact, la lecture des anciennes clés de pause, le badge et la
+  séparation des contextes normal et privé.
+- Les builds Chrome et Firefox et les empreintes des deux ZIP ont été
+  vérifiés dans un dossier temporaire. Le lint Firefox relève les deux
+  avertissements connus et aucune erreur. Les essais en navigateur n’ont
+  pas été relancés pour ce changement.
+
+## Liste d’autorisation vide — 4 décembre 2026
+
+- Les 182 tests Node.js réussissent. Les nouveaux scénarios couvrent les
+  listes vides ou invalides, les clics natifs et la priorité des règles
+  explicites, ainsi que le message affiché après l’import.
+- Les builds Chrome et Firefox et les empreintes des deux ZIP ont été
+  vérifiés dans un dossier temporaire. Le lint Firefox relève les deux
+  avertissements connus et aucune erreur. Les essais en navigateur n’ont
+  pas été relancés pour ce changement.
+
+## Modification des thèmes personnels — 4 décembre 2026
+
+- Les 179 tests Node.js réussissent. Les nouveaux scénarios couvrent le
+  renommage avec conservation de l’identifiant, l’annulation et la saisie
+  préservée pendant une réponse retardée ou un conflit entre fenêtres.
+- Playwright sous Chrome avec API d’extension simulées vérifie le bouton,
+  l’actualisation de la miniature, l’annulation, la sauvegarde et la
+  restauration du thème renommé après suppression.
+- Les builds Chrome et Firefox et les empreintes des ZIP ont été vérifiés
+  dans un dossier temporaire. Le lint Firefox remonte les deux avertissements
+  connus et aucune erreur. Les essais des extensions chargées restent à faire.
+
+## Contexte des règles rapides — 4 décembre 2026
+
+- Les 176 tests Node.js réussissent. Les scénarios ciblés couvrent une
+  fermeture ou une navigation pendant la demande, y compris une navigation
+  en cours signalée par le navigateur simulé. Ils vérifient la destination de
+  la règle, l’ancienne commande de pause et une confirmation retardée.
+- Les builds Chrome et Firefox et les empreintes des deux ZIP ont été vérifiés
+  dans un dossier temporaire. Le lint Firefox relève les deux avertissements
+  connus et aucune erreur. Les essais en navigateur restent à faire pour ce lot.
+
+## Règles de domaine en double — 4 décembre 2026
+
+- Les 172 tests Node.js réussissent. Les tests ajoutés couvrent la lecture et
+  l’import de doublons sous plusieurs formes, la priorité des sous-domaines,
+  la conservation des notes et la modification d’une ancienne règle via le worker.
+- Les builds Chrome et Firefox et les empreintes des deux ZIP ont été vérifiés
+  dans un dossier temporaire. Le lint Firefox relève les deux avertissements
+  connus et aucune erreur. Les essais en navigateur n’ont pas été relancés
+  pour ce changement.
+
+## Deuxième lot de correctifs de la revue du 4 décembre 2026
+
+- Les 170 tests Node.js réussissent. Les scénarios ajoutés couvrent les lectures
+  retardées ou invalides, la priorité d’une notification de pause, les demandes
+  compactes qui se chevauchent et la perte de confirmation. Un test vérifie
+  aussi le succès d’une création de fenêtre suivie d’un échec d’écriture en session.
+- Le contrôle Playwright complet sous Chrome avec API d’extension simulées
+  réussit. Il couvre notamment le lien prévisualisé, les fenêtres compactes
+  sans barre et la fermeture immédiate avec **Nouvel onglet**.
+- Les builds Chrome et Firefox et les empreintes des deux ZIP ont été vérifiés
+  dans un dossier temporaire. Le lint Firefox relève les deux avertissements
+  connus et aucune erreur. Les essais avec les extensions chargées restent à
+  effectuer.
+
+## Premier lot de correctifs de la revue du 4 décembre 2026
+
+- Les 163 tests Node.js réussissent. Le harnais vérifie le routage des URL
+  vers le document principal, le rejet des origines inattendues, l’expiration
+  de l’identifiant au rechargement, l’ouverture des paramètres privés avec
+  les deux espaces de noms Chrome et la relance d’un export après erreur.
+- Playwright sous Chrome avec API d’extension simulées confirme la reprise de
+  lecture, les redirections, le suivi des navigations internes sans rechargement
+  et l’ouverture à la bonne adresse. Le titre de l’adresse dans le DOM de
+  l’aperçu ne contient plus l’URL complète.
+- Les builds et les ZIP Chrome et Firefox `1.0.1` ont été vérifiés dans
+  un dossier temporaire. Les deux empreintes SHA-256 sont valides. Le lint
+  Firefox relève deux avertissements connus et aucune erreur.
+- Les parcours avec l’extension chargée, dont l’ouverture des paramètres
+  depuis un onglet privé Chrome, restent à vérifier.
+
+## Suppression du volet Exceptions par site et fermeture des paramètres — 4 décembre 2026
+
+- Les 161 tests Node.js réussissent. Les tests de l’éditeur retiré ont été
+  remplacés par une vérification de la conservation des règles et filtres
+  lors d’une sauvegarde ordinaire.
+- Le contrôle Playwright dans Chrome, avec API d’extension simulées, confirme
+  l’absence du volet et la fermeture de la fenêtre de paramètres avec Échap.
+  La fenêtre d’origine reste ouverte et Échap pendant une composition IME
+  laisse les paramètres ouverts.
+- Les builds et ZIP Chrome et Firefox `1.0.1` ont été vérifiés dans un dossier
+  temporaire. Le lint Firefox relève les deux avertissements déjà connus
+  et aucune erreur. Les extensions chargées restent à vérifier.
+
+## Retrait de l’onglet Sites — état intermédiaire du 4 décembre 2026
+
+- Les 177 tests Node.js réussissent. Le test de navigation couvre les trois
+  rubriques, leur sélection au clavier et le retour du focus.
+- Le contrôle Playwright dans Chrome avec API d’extension simulées vérifie les
+  trois onglets, le volet **Exceptions par site** replié à l’ouverture, la
+  visibilité du bouton de pause après ouverture et l’annulation d’une
+  suppression de règle au nouvel emplacement.
+- Les builds et les ZIP Chrome et Firefox `1.0.1` ont été générés dans un
+  dossier temporaire. Les deux empreintes SHA-256 sont valides. Le lint
+  Firefox relève les deux avertissements connus et aucune erreur.
+- Le chargement des extensions dans Chrome et Firefox reste à vérifier.
+
 ## Sauvegarde du panneau intégré — 18 novembre 2026
 
 - Node.js 24.10.0 : 177 tests réussis. Les scénarios ciblés couvrent deux
@@ -286,7 +543,7 @@ Charger les paquets selon [Installation](installation.md), puis relever le navig
 | Navigation | Précédent/suivant, redirection et changement d’URL mettent à jour Copier et Nouvel onglet. |
 | Pages lentes ou bloquées | Le délai de confirmation propose les alternatives; une confirmation tardive rétablit la page. |
 | Fenêtre compacte | Une source privée ouvre une fenêtre privée; un refus ne provoque pas un repli normal. |
-| Paramètres et site source | Le bon onglet est ciblé, les brouillons sont conservés et la fermeture de la source désactive les actions de site. |
+| Paramètres et site source | L’identifiant de l’onglet source est conservé à l’ouverture des paramètres. Le worker refuse une règle rapide si sa page source a changé ou si son onglet a disparu. |
 | Pause | Le même hôte partage sa pause dans un contexte, avec séparation normal/privé. |
 | Redimensionnement | Après réduction puis agrandissement, panneau et barre d’actions restent accessibles; tester aussi les gestes manuels et le zoom. |
 | Plusieurs paramètres | Des modifications indépendantes restent conservées; un conflit sur le même élément ne doit pas effacer un brouillon silencieusement. |

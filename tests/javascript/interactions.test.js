@@ -1,5 +1,6 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const { webcrypto } = require('node:crypto');
 const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
@@ -129,7 +130,7 @@ async function contentHarness({ embedded = false, configure = () => {} } = {}) {
   const mutations = [];
   let frameId = 0;
   Object.assign(context, {
-    document, Element, HTMLElement: Element,
+    document, Element, HTMLElement: Element, crypto: webcrypto,
     requestAnimationFrame(callback) { frames.set(++frameId, callback); return frameId; },
     cancelAnimationFrame(id) { frames.delete(id); },
     chrome: {
@@ -137,7 +138,7 @@ async function contentHarness({ embedded = false, configure = () => {} } = {}) {
         get(defaults, cb) { cb({ ...defaults, ...structuredClone(store) }); },
         set(settings, cb) { Object.assign(store, structuredClone(settings)); cb?.(); }
       } },
-      runtime: { sendMessage(message, cb) {
+      runtime: { onMessage: { addListener(listener) { this.listener = listener; } }, sendMessage(message, cb) {
         if (message.type === "MUTATE_SETTINGS") {
           mutations.push(structuredClone(message));
           for (const change of message.scalars || []) store[change.key] = change.value;
@@ -163,10 +164,11 @@ async function contentHarness({ embedded = false, configure = () => {} } = {}) {
   };
   if (embedded) {
     harness.window.top = { postMessage(message) { messages.push(message); } };
+    harness.window.parent = harness.window.top;
     vm.runInContext(source('content.js'), context);
     return { ...harness, document, messages, runFrames, frames, store, mutations };
   }
-  const script = source('content.js').replace(/\}\)\(\);\s*$/, 'this.testApi = { STATE, startPreviewLoadTimer, doClose, openPreview, panelGestureRect, initResizeListeners, applyOverlayLayout, scheduleOverlayLayout, editSettings, scheduleSettingsSave, saveSettings, retrySettingsSave, discardSettingsDraft, updateSettingsSaveStatus, recordPreviewNavigation, navigatePreviewHistory, openCurrentInTab, refreshPreview }; })();');
+  const script = source('content.js').replace(/\}\)\(\);\s*$/, 'this.testApi = { STATE, startPreviewLoadTimer, doClose, openPreview, panelGestureRect, initResizeListeners, applyOverlayLayout, scheduleOverlayLayout, editSettings, scheduleSettingsSave, saveSettings, retrySettingsSave, discardSettingsDraft, updateSettingsSaveStatus, recordPreviewNavigation, navigatePreviewHistory, openCurrentInTab, openCurrentInPopup, refreshPreview, savePreviewSiteRule, copyCurrentUrl, openManualCopy }; })();');
   vm.runInContext(script, context);
   await Promise.resolve();
   const { STATE } = context.testApi;
@@ -233,13 +235,17 @@ test('Échap préserve la composition dans la page source et dans une iframe', a
     }
     messages.length = 0;
     for (const flags of [{ isComposing: true }, { keyCode: 229 }, { defaultPrevented: true }]) {
-      document.listeners.keydown({ key: 'Escape', ...flags });
+      document.listeners.keydown({ key: 'Escape', isTrusted: true, ...flags });
       if (STATE) assert.equal(STATE.root.classList.contains('peek-settings-open'), true);
       assert.equal(messages.length, 0);
     }
-    document.listeners.keydown({ key: 'Escape' });
+    if (embedded) {
+      document.listeners.keydown({ key: 'Escape', isTrusted: false });
+      assert.equal(messages.length, 0);
+    }
+    document.listeners.keydown({ key: 'Escape', isTrusted: true });
     if (STATE) assert.equal(STATE.root.classList.contains('peek-settings-open'), false);
-    else assert.equal(messages[0].type, 'CLOSE_PEEK_PREVIEW');
+    else assert.equal(messages[0].type, 'ESCAPE_FROM_FRAME');
   }
 });
 
@@ -270,11 +276,25 @@ test('une règle explicite autorisée prend priorité sur la liste des exclusion
   assert.equal(messages.length, 1);
 });
 
+test('une liste d’autorisation vide préserve les clics natifs et la priorité des règles explicites', async () => {
+  const { STATE, click, messages } = await contentHarness();
+  STATE.settings.domainListMode = 'whitelist';
+  STATE.settings.domainList = ' , https://';
+  STATE.settings.domainRules = 'allowed.example = compact\nblocked.allowed.example = blocked';
+  for (const type of ['click', 'auxclick']) {
+    assert.deepEqual(click('https://other.example/', type), { prevented: false, stopped: false });
+    assert.deepEqual(click('https://blocked.allowed.example/', type), { prevented: false, stopped: false });
+    assert.deepEqual(click('https://sub.allowed.example/', type), { prevented: true, stopped: true });
+  }
+  assert.deepEqual(messages.map(message => message.url), ['https://sub.allowed.example/', 'https://sub.allowed.example/']);
+});
+
 test('aperçu : confirmation valide, délai expiré, confirmation tardive et nouvelle navigation', async () => {
   const { context, STATE, window, timers } = await contentHarness();
   STATE.root = element();
   STATE.root.classList.add('peek-visible');
-  STATE.iframe = { contentWindow: {} };
+  let challenge;
+  STATE.iframe = { contentWindow: { postMessage(message) { challenge = message; } } };
   STATE.currentUrl = 'https://preview.example/';
   STATE.previewHistory = [STATE.currentUrl];
   STATE.previewHistoryIndex = 0;
@@ -282,23 +302,36 @@ test('aperçu : confirmation valide, délai expiré, confirmation tardive et nou
   STATE.helpEl = { querySelector: () => help };
   const message = {
     source: STATE.iframe.contentWindow, origin: 'https://preview.example',
-    data: { source: 'peek-preview', type: 'PEEK_FRAME_NAVIGATION', url: STATE.currentUrl }
+    data: { source: 'peek-preview', type: 'PEEK_FRAME_READY' }
+  };
+  const confirm = (requestId, url = STATE.currentUrl) => {
+    let response;
+    context.chrome.runtime.onMessage.listener({ type: 'PREVIEW_FRAME_REPORTED', requestId, url }, {},
+      value => { response = value; });
+    return response.ok;
   };
   context.testApi.startPreviewLoadTimer();
   window.listeners.message({ ...message, source: {} });
-  window.listeners.message({ ...message, origin: 'https://wrong.example' });
+  assert.equal(challenge, undefined);
+  assert.equal(confirm('1'.repeat(32)), false);
   assert.equal(STATE.root.classList.contains('peek-loading'), true);
   assert.equal(timers.size, 1);
   [...timers.values()][0]();
   assert.equal(STATE.root.classList.contains('peek-blocked'), true);
   assert.match(help.textContent, /n’a pas pu être confirmé/);
   window.listeners.message(message);
+  assert.equal(challenge.type, 'SYNC_PREVIEW_FRAME');
+  assert.equal(confirm(challenge.requestId, 'https://wrong.example/'), false);
+  assert.equal(confirm(challenge.requestId), true);
   assert.equal(STATE.root.classList.contains('peek-loading'), false);
   assert.equal(STATE.root.classList.contains('peek-blocked'), false);
   assert.equal(timers.size, 0);
-  context.testApi.startPreviewLoadTimer();
+  const oldChallenge = challenge.requestId;
+  context.testApi.refreshPreview();
   assert.equal(STATE.root.classList.contains('peek-loading'), true);
+  assert.equal(confirm(oldChallenge), false);
   window.listeners.message(message);
+  assert.equal(confirm(challenge.requestId), true);
   assert.equal(timers.size, 0);
 });
 
@@ -323,6 +356,10 @@ function popupHarness(backend = settingsBackend()) {
   node('theme-colors').dataset = { enabledBy: 'theme', enabledValue: 'custom' };
   node('conflict-notice').hidden = true;
   node('undo-notice').hidden = true;
+  const resetDialog = node('reset-confirmation');
+  resetDialog.open = false;
+  resetDialog.showModal = () => { resetDialog.open = true; };
+  resetDialog.close = () => { resetDialog.open = false; };
   context.document = {
     createElement: () => element(),
     querySelector: selector => node(selector.slice(1)),
@@ -416,12 +453,93 @@ for (const failure of ['fail', 'throwOnWrite']) {
     harness.context.storeSettings({}, () => { succeeded = true; });
     assert.equal(succeeded, false);
     harness.node('reset').listeners.click();
+    harness.node('confirm-reset').listeners.click();
     assert.match(harness.node('status').textContent, /Échec/);
     harness.node('import-file').listeners.change({ target: { files: [{ contents: '{"backdropBlur":80}' }] } });
     assert.match(harness.node('status').textContent, /Échec/);
     assert.equal(harness.node('save-toast').classList.contains('save-toast-visible'), false);
   });
 }
+
+test('un export interrompu ne télécharge rien et peut être relancé', () => {
+  const { context, node, backend } = popupHarness(settingsBackend({ openMode: 'compact' }));
+  const downloads = [];
+  context.document.body = { appendChild(anchor) {
+    anchor.click = () => downloads.push(anchor.href);
+    anchor.remove = () => {};
+  } };
+  context.chrome.storage.local.get = (_, callback) => {
+    context.chrome.runtime.lastError = { message: 'Lecture indisponible' };
+    callback(undefined);
+    delete context.chrome.runtime.lastError;
+  };
+  node('export-settings').listeners.click();
+  assert.equal(downloads.length, 0);
+  assert.match(node('status').textContent, /Impossible de lire/);
+  context.chrome.storage.local.get = (_, callback) => callback(backend.read());
+  node('export-settings').listeners.click();
+  assert.equal(downloads.length, 1);
+  assert.equal(JSON.parse(decodeURIComponent(downloads[0].split(',')[1])).openMode, 'compact');
+});
+
+test('la réinitialisation permet d’exporter et exige une confirmation explicite', () => {
+  const { context, node, backend } = popupHarness(settingsBackend({
+    openMode: 'compact', domainRules: 'example.com = compact',
+    savedThemes: [{ id: 'lecture', name: 'Lecture', colors: { customAccent: '#abcdef' } }]
+  }));
+  const downloads = [];
+  context.document.body = { appendChild(anchor) {
+    anchor.click = () => downloads.push(anchor.href);
+    anchor.remove = () => {};
+  } };
+  node('reset').listeners.click();
+  assert.equal(node('reset-confirmation').open, true);
+  assert.equal(node('reset-theme-count').textContent, '1');
+  assert.equal(node('reset-rule-count').textContent, '1');
+  assert.equal(backend.writes.length, 0);
+  node('export-before-reset').listeners.click();
+  assert.equal(node('reset-export-status').textContent, 'Exporté');
+  const backup = JSON.parse(decodeURIComponent(downloads[0].split(',')[1]));
+  assert.equal(backup.savedThemes[0].name, 'Lecture');
+  assert.equal(backup.domainRules, 'example.com = compact');
+  node('cancel-reset').listeners.click();
+  assert.equal(node('reset-confirmation').open, false);
+  assert.equal(backend.writes.length, 0);
+
+  node('reset').listeners.click();
+  node('confirm-reset').listeners.click();
+  assert.equal(node('reset-confirmation').open, false);
+  assert.equal(backend.writes.length, 1);
+  assert.equal(backend.data.savedThemes.length, 0);
+  assert.equal(backend.data.domainRules, '');
+  assert.equal(backend.data.openMode, 'overlay');
+});
+
+test('des réglages modifiés après l’ouverture exigent de revoir la confirmation', () => {
+  const { node, backend } = popupHarness(settingsBackend({ domainRules: 'one.example = blocked' }));
+  node('reset').listeners.click();
+  backend.setDirect({ domainRules: 'one.example = blocked\ntwo.example = compact' });
+  node('confirm-reset').listeners.click();
+  assert.equal(backend.writes.length, 1);
+  assert.match(backend.data.domainRules, /two\.example/);
+  assert.equal(node('conflict-notice').hidden, false);
+  node('reapply-settings').listeners.click();
+  assert.equal(node('reset-confirmation').open, true);
+  assert.equal(node('reset-rule-count').textContent, '2');
+  assert.equal(backend.writes.length, 1);
+  node('confirm-reset').listeners.click();
+  assert.equal(backend.data.domainRules, '');
+});
+
+test('l’import d’une liste d’autorisation vide signale le filtrage actif', () => {
+  const { node, backend } = popupHarness();
+  node('import-file').listeners.change({ target: { files: [{
+    contents: JSON.stringify({ domainListMode: 'whitelist', domainList: ' , https://' })
+  }] } });
+  assert.equal(backend.data.domainListMode, 'whitelist');
+  assert.match(node('status').textContent, /liste d’autorisation est vide/);
+  assert.match(node('status').textContent, /règles explicites/);
+});
 
 test('un import recharge les deux intensités du brouillon', () => {
   const { context, node, switchMode, writes } = popupHarness();
@@ -436,19 +554,22 @@ test('un import recharge les deux intensités du brouillon', () => {
 });
 
 
-test('une règle ajoutée dans une fenêtre et un réglage enregistré dans l’autre sont tous conservés', () => {
-  const backend = settingsBackend();
-  const a = popupHarness(backend);
-  const b = popupHarness(backend);
-  b.node('rule-domain').value = 'example.com';
-  b.node('rule-mode').value = 'compact';
-  assert.equal(b.context.applyDomainRuleEdit(), true);
-  b.context.saveSettings();
-  a.node('settings-form').elements.openMode.value = 'compact';
-  a.context.saveSettings();
-  assert.match(backend.data.domainRules, /example\.com = compact/);
+test('une sauvegarde ordinaire préserve les préférences de site et une règle ajoutée depuis un aperçu', () => {
+  const backend = settingsBackend({
+    domainListMode: 'blacklist', domainList: 'blocked.example',
+    autoCompactFallback: false, compactFallbackDomains: 'compact.example',
+    domainRules: 'one.example = blocked'
+  });
+  const { context, node } = popupHarness(backend);
+  node('settings-form').elements.openMode.value = 'compact';
+  backend.applyMutation({ domainRules: [{ domain: 'two.example', mode: 'compact' }] });
+  context.saveSettings();
+  assert.equal(backend.data.domainRules, 'one.example = blocked\ntwo.example = compact');
+  assert.equal(backend.data.domainListMode, 'blacklist');
+  assert.equal(backend.data.domainList, 'blocked.example');
+  assert.equal(backend.data.autoCompactFallback, false);
+  assert.equal(backend.data.compactFallbackDomains, 'compact.example');
   assert.equal(backend.data.openMode, 'compact');
-  assert.equal(backend.data.theme, 'catppuccin');
 });
 
 test('un thème créé dans une fenêtre survit à la sauvegarde d’une option dans l’autre', () => {
@@ -476,30 +597,14 @@ test('deux créations de thèmes simultanées restent toutes les deux disponible
   assert.deepEqual(backend.data.savedThemes.map(item => item.name), ['Premier', 'Second']);
 });
 
-test('une règle ajoutée ailleurs est conservée quand un brouillon local est sauvegardé', () => {
-  const backend = settingsBackend();
-  const a = popupHarness(backend);
-  const b = popupHarness(backend);
-  a.node('rule-domain').value = 'draft.example';
-  a.node('rule-mode').value = 'blocked';
-  assert.equal(a.context.applyDomainRuleEdit(), true);
-  b.node('rule-domain').value = 'remote.example';
-  b.node('rule-mode').value = 'compact';
-  assert.equal(b.context.applyDomainRuleEdit(), true);
-  b.context.saveSettings();
-  a.context.saveSettings();
-  assert.match(backend.data.domainRules, /draft\.example = blocked/);
-  assert.match(backend.data.domainRules, /remote\.example = compact/);
-});
-
 test('un changement externe actualise les champs intacts sans effacer une saisie locale', () => {
   const backend = settingsBackend();
   const a = popupHarness(backend);
   const b = popupHarness(backend);
-  a.node('settings-form').elements.domainList.value = 'brouillon.example';
+  a.node('settings-form').elements.position.value = 'topLeft';
   b.node('settings-form').elements.theme.value = 'nord';
   b.context.saveSettings();
-  assert.equal(a.node('settings-form').elements.domainList.value, 'brouillon.example');
+  assert.equal(a.node('settings-form').elements.position.value, 'topLeft');
   assert.equal(a.node('settings-form').elements.theme.value, 'nord');
   assert.match(a.node('status').textContent, /conservées/);
 });
@@ -1224,6 +1329,91 @@ test('une erreur de sauvegarde de thème ne modifie pas la bibliothèque', () =>
   assert.match(harness.node('status').textContent, /Échec/);
 });
 
+test('Modifier met à jour le même thème personnel, avec aperçu et annulation du brouillon', () => {
+  const backend = settingsBackend({
+    theme: 'saved:lecture', customAccent: '#654321',
+    savedThemes: [{ id: 'lecture', name: 'Lecture', colors: { customAccent: '#123456', customBackdropOpacity: 32 } }]
+  });
+  const { node, context } = popupHarness(backend);
+  const form = node('settings-form');
+  const preview = new Map();
+  node('theme-preview').style.setProperty = (key, value) => preview.set(key, value);
+  assert.equal(node('edit-theme').disabled, false);
+  node('edit-theme').listeners.click();
+  assert.equal(node('theme-colors').disabled, false);
+  assert.equal(form.elements.theme.value, 'saved:lecture');
+  form.elements.customAccent.value = '#abcdef';
+  form.listeners.input();
+  assert.equal(preview.get('--peek-accent'), '#abcdef');
+  assert.equal(context.getFormSettings().customAccent, '#654321');
+  assert.equal(backend.writes.length, 0);
+  node('cancel-theme-edit').listeners.click();
+  assert.equal(form.elements.customAccent.value, '#123456');
+  assert.equal(node('theme-colors').disabled, true);
+
+  node('edit-theme').listeners.click();
+  node('theme-name').value = 'Lecture du soir';
+  form.elements.customAccent.value = '#abcdef';
+  node('save-theme').listeners.click();
+  assert.equal(backend.data.savedThemes.length, 1);
+  assert.equal(backend.data.savedThemes[0].id, 'lecture');
+  assert.equal(backend.data.savedThemes[0].name, 'Lecture du soir');
+  assert.equal(backend.data.savedThemes[0].colors.customAccent, '#abcdef');
+  assert.equal(backend.data.savedThemes[0].colors.customBackdropOpacity, 32);
+  assert.equal(backend.data.customAccent, '#654321');
+  assert.equal(node('cancel-theme-edit').hidden, true);
+});
+
+test('Modifier garde la saisie lors d’un conflit sur le thème et Réappliquer utilise la saisie courante', () => {
+  const backend = settingsBackend({
+    theme: 'saved:lecture',
+    savedThemes: [{ id: 'lecture', name: 'Lecture', colors: { customAccent: '#123456' } }]
+  });
+  const { node } = popupHarness(backend);
+  const form = node('settings-form');
+  node('edit-theme').listeners.click();
+  form.elements.customAccent.value = '#abcdef';
+  const other = backend.data.savedThemes[0];
+  backend.applyMutation({ savedThemes: [{ id: other.id, theme: { ...other, name: 'Autre nom' } }] });
+  node('save-theme').listeners.click();
+  assert.equal(node('conflict-notice').hidden, false);
+  assert.equal(backend.data.savedThemes[0].name, 'Autre nom');
+  assert.equal(form.elements.customAccent.value, '#abcdef');
+  assert.equal(node('theme-name').value, 'Lecture');
+  node('theme-name').value = 'Lecture du soir';
+  node('reapply-settings').listeners.click();
+  assert.equal(backend.data.savedThemes[0].id, 'lecture');
+  assert.equal(backend.data.savedThemes[0].name, 'Lecture du soir');
+  assert.equal(backend.data.savedThemes[0].colors.customAccent, '#abcdef');
+});
+
+test('la réponse d’enregistrement d’un thème laisse les changements saisis entre-temps dans l’éditeur', () => {
+  const backend = settingsBackend({
+    theme: 'saved:lecture',
+    savedThemes: [{ id: 'lecture', name: 'Lecture', colors: { customAccent: '#123456' } }]
+  });
+  const { context, node } = popupHarness(backend);
+  const form = node('settings-form');
+  const send = context.chrome.runtime.sendMessage;
+  let reply;
+  context.chrome.runtime.sendMessage = (message, callback) => send(message, response => {
+    reply = () => callback(response);
+  });
+  node('edit-theme').listeners.click();
+  form.elements.customAccent.value = '#abcdef';
+  node('save-theme').listeners.click();
+  form.elements.customAccent.value = '#234567';
+  reply();
+  assert.equal(backend.data.savedThemes[0].colors.customAccent, '#abcdef');
+  assert.equal(form.elements.customAccent.value, '#234567');
+  assert.equal(node('theme-colors').disabled, false);
+  assert.match(node('status').textContent, /modifications restent/);
+  node('save-theme').listeners.click();
+  reply();
+  assert.equal(backend.data.savedThemes[0].colors.customAccent, '#234567');
+  assert.equal(node('cancel-theme-edit').hidden, true);
+});
+
 test('la miniature suit le thème, le cadre, l’ombre et l’animation', () => {
   const { node } = popupHarness();
   const form = node('settings-form');
@@ -1277,6 +1467,160 @@ test('la pause conserve les clics natifs même si une règle autorise le lien', 
   assert.equal(click('https://example.com/').prevented, true);
 });
 
+test('la notification de pause vise aussi une page dont l’hôte se termine par un point', async () => {
+  const { context, window, click } = await contentHarness();
+  window.location.href = 'https://source.example./article';
+  const onMessage = context.chrome.runtime.onMessage.listener;
+  onMessage({ type: 'SITE_PAUSE_CHANGED', hostname: 'source.example', paused: true });
+  assert.equal(click('https://target.example/').prevented, false);
+  onMessage({ type: 'SITE_PAUSE_CHANGED', hostname: 'source.example.', paused: false });
+  assert.equal(click('https://target.example/').prevented, true);
+});
+
+test('les déclencheurs attendent une lecture valide des réglages et de la pause', async () => {
+  let readSettings, readPause;
+  const { context, click, messages, document, Element } = await contentHarness({
+    configure(context) {
+      context.chrome.storage.local.get = (_, callback) => { readSettings = callback; };
+      const send = context.chrome.runtime.sendMessage;
+      context.chrome.runtime.sendMessage = (message, callback) => {
+        if (message.type === 'GET_SITE_PAUSE') readPause = callback;
+        else send(message, callback);
+      };
+    }
+  });
+  const url = 'https://target.example/';
+  const anchor = Object.assign(new Element(), { href: url });
+  anchor.closest = () => anchor;
+  document.listeners.pointerover({ target: anchor });
+  const onMessage = context.chrome.runtime.onMessage.listener;
+  assert.deepEqual(click(url, 'click'), { prevented: false, stopped: false });
+  onMessage({ type: 'PREVIEW_URL', url });
+  onMessage({ type: 'PREVIEW_HOVERED_LINK' });
+  assert.equal(messages.length, 0);
+  readSettings({ ...settingsApi.PEEK_DEFAULT_SETTINGS, openMode: 'compact', middleClick: true });
+  await Promise.resolve();
+  assert.equal(click(url, 'auxclick').prevented, false);
+  readPause({ ok: true, paused: false });
+  assert.equal(click(url, 'auxclick').prevented, true);
+});
+
+test('une lecture de la pause retardée ne remplace pas une notification plus récente', async () => {
+  let readPause;
+  const { context, click } = await contentHarness({ configure(context) {
+    const send = context.chrome.runtime.sendMessage;
+    context.chrome.runtime.sendMessage = (message, callback) => {
+      if (message.type === 'GET_SITE_PAUSE') readPause = callback;
+      else send(message, callback);
+    };
+  } });
+  const onMessage = context.chrome.runtime.onMessage.listener;
+  onMessage({ type: 'SITE_PAUSE_CHANGED', hostname: 'source.example', paused: true });
+  readPause({ ok: true, paused: false });
+  assert.equal(click('https://target.example/').prevented, false);
+  onMessage({ type: 'SITE_PAUSE_CHANGED', hostname: 'source.example', paused: false });
+  assert.equal(click('https://target.example/').prevented, true);
+});
+
+test('une lecture de réglages ou une réponse de pause invalide laisse le lien suivre sa route', async () => {
+  for (const invalid of ['settings', 'pause']) {
+    const { click, messages } = await contentHarness({ configure(context) {
+      if (invalid === 'settings') context.chrome.storage.local.get = (_, callback) => callback(undefined);
+      else {
+        const send = context.chrome.runtime.sendMessage;
+        context.chrome.runtime.sendMessage = (message, callback) => {
+          if (message.type === 'GET_SITE_PAUSE') callback({ ok: true });
+          else send(message, callback);
+        };
+      }
+    } });
+    assert.equal(click('https://target.example/', 'click').prevented, false, invalid);
+    assert.equal(messages.length, 0);
+  }
+});
+
+test('l’ouverture compacte automatique préserve l’URL de l’aperçu affiché', async () => {
+  const { context, STATE, click, messages } = await overlayLayoutHarness();
+  STATE.currentUrl = 'https://preview.example/';
+  const url = 'https://compact.example/';
+  assert.equal(click(url).prevented, true);
+  assert.equal(messages.at(-1).type, 'OPEN_COMPACT_WINDOW');
+  assert.equal(messages.at(-1).url, url);
+  assert.equal(STATE.currentUrl, 'https://preview.example/');
+  context.testApi.openCurrentInTab();
+  assert.equal(messages.at(-1).url, 'https://preview.example/');
+});
+
+test('une transition ou une réponse compacte ancienne laisse le nouvel aperçu intact', async () => {
+  for (const phase of ['transition', 'reply']) {
+    const { context, STATE, timers } = await overlayLayoutHarness();
+    STATE.settings.openMode = 'overlay';
+    STATE.settings.animation = phase === 'transition' ? 'slide' : 'none';
+    STATE.settings.closeAfterOpen = true;
+    STATE.currentUrl = 'https://preview.example/one';
+    STATE.settingsButton = element();
+    STATE.title = element();
+    STATE.urlLabel = element();
+    const requests = [];
+    context.chrome.runtime.sendMessage = (message, reply) => requests.push({ message, reply });
+    context.testApi.openCurrentInPopup();
+    context.testApi.openCurrentInPopup();
+    const delayedLaunch = [...timers.values()][0];
+    const next = new URL('https://preview.example/two');
+    context.testApi.openPreview({ textContent: 'Autre lien' }, next);
+    if (phase === 'transition') {
+      delayedLaunch();
+      assert.equal(requests.length, 0);
+    } else {
+      assert.equal(requests.length, 1);
+      assert.equal(requests[0].message.url, 'https://preview.example/one');
+      requests[0].reply({ ok: true });
+    }
+    assert.equal(STATE.root.classList.contains('peek-visible'), true);
+    assert.equal(STATE.currentUrl, next.href);
+  }
+});
+
+test('une ouverture compacte sans confirmation conserve l’aperçu et évite un onglet de secours en double', async () => {
+  const { context, STATE } = await overlayLayoutHarness();
+  const notice = element();
+  context.document.getElementById = () => notice;
+  STATE.currentUrl = 'https://preview.example/';
+  STATE.settings.animation = 'none';
+  STATE.settings.closeAfterOpen = true;
+  const requests = [];
+  context.chrome.runtime.sendMessage = (message, callback) => requests.push({ message, callback });
+  context.testApi.openCurrentInPopup();
+  requests[0].callback(undefined);
+  assert.equal(STATE.root.classList.contains('peek-visible'), true);
+  assert.equal(requests.length, 1);
+  assert.match(notice.textContent, /Impossible de confirmer/);
+  context.testApi.openCurrentInPopup();
+  requests[1].callback({ ok: false });
+  assert.equal(requests[2].message.type, 'OPEN_URL_IN_TAB');
+  assert.equal(STATE.root.classList.contains('peek-visible'), true);
+  requests[2].callback({ ok: true });
+  assert.equal(STATE.root.classList.contains('peek-visible'), false);
+});
+
+test('l’ouverture compacte conserve l’aperçu sans transition si la fermeture est désactivée', async () => {
+  const { context, STATE, timers } = await overlayLayoutHarness();
+  STATE.currentUrl = 'https://preview.example/';
+  STATE.settings.animation = 'slide';
+  STATE.settings.closeAfterOpen = false;
+  let reply;
+  context.chrome.runtime.sendMessage = (message, callback) => {
+    assert.equal(message.type, 'OPEN_COMPACT_WINDOW');
+    reply = callback;
+  };
+  context.testApi.openCurrentInPopup();
+  assert.equal(timers.size, 0);
+  assert.equal(STATE.root.classList.contains('peek-to-compact'), false);
+  reply({ ok: true });
+  assert.equal(STATE.root.classList.contains('peek-visible'), true);
+  assert.equal(STATE.currentUrl, 'https://preview.example/');
+});
+
 test('une ouverture compacte après invalidation du contexte invite à recharger la page', async () => {
   for (const phase of ['initial', 'fallback']) {
     const { context, click, window, document } = await contentHarness();
@@ -1309,93 +1653,43 @@ test('Échap ferme une fenêtre compacte sans barre, en respectant la préféren
   assert.equal(messages[0].windowId, 42);
 });
 
-
-
-test('la popup permet de mettre en pause, réactiver et mémoriser une règle de site', () => {
-  const { context, node } = popupHarness();
-  let paused = false;
-  const requests = [];
-  context.chrome.tabs = { query(options, cb) { cb([{ id: 12, url: 'https://site.example/page' }]); } };
-  context.chrome.runtime.sendMessage = (message, cb) => {
-    requests.push(message);
-    if (message.type === 'SET_SITE_PAUSE') paused = message.paused;
-    cb({ ok: true, paused, domainRules: 'site.example = compact', hostname: 'site.example' });
-  };
-  context.initSiteControls();
-  assert.equal(node('current-site').textContent, 'site.example');
-  node('pause-site').listeners.click();
-  assert.equal(paused, true);
-  assert.match(node('pause-site').textContent, /Réactiver/);
-  node('pause-site').listeners.click();
-  assert.equal(paused, false);
-  node('current-site-mode').value = 'compact';
-  node('save-site-rule').listeners.click();
-  assert.equal(requests.at(-1).url, 'https://site.example/page');
-  assert.equal(requests.at(-1).mode, 'compact');
-  assert.equal(node('settings-form').elements.domainRules.value, 'site.example = compact');
+test('Échap relayé ferme une fenêtre compacte et épargne les onglets ordinaires', async () => {
+  const { context, STATE, messages } = await contentHarness();
+  const receive = context.chrome.runtime.onMessage.listener;
+  const escape = { type: 'FRAME_ESCAPE', requestId: null };
+  receive(escape);
+  assert.equal(messages.length, 0);
+  STATE.compactWindowId = 42;
+  STATE.settings.closeWithEsc = false;
+  receive(escape);
+  assert.equal(messages.length, 0);
+  STATE.settings.closeWithEsc = true;
+  receive(escape);
+  assert.equal(messages[0].type, 'CLOSE_COMPACT_WINDOW');
+  assert.equal(messages[0].windowId, 42);
 });
 
-test('une erreur de pause dans la popup conserve le bouton dans son état initial', () => {
-  const { context, node } = popupHarness();
-  context.chrome.tabs = { query(options, cb) { cb([{ id: 1, url: 'https://site.example/' }]); } };
-  context.chrome.runtime.sendMessage = (message, cb) => cb({ ok: message.type === 'GET_SITE_PAUSE', paused: false });
-  context.initSiteControls();
-  node('pause-site').listeners.click();
-  assert.match(node('pause-site').textContent, /Mettre en pause/);
-  assert.equal(node('pause-site').disabled, false);
-  assert.match(node('site-status').textContent, /Impossible/);
-});
-
-test('les paramètres en fenêtre utilisent le site de l’onglet d’origine', () => {
-  const { context, node, window } = popupHarness();
-  window.location.href = 'chrome-extension://test/popup.html?sourceTabId=12';
-  context.chrome.tabs = {
-    query() { assert.fail('le site ne doit pas venir de la fenêtre de paramètres'); },
-    get(id, cb) { assert.equal(id, 12); cb({ id, url: 'https://source.example/page' }); }
-  };
-  context.chrome.runtime.sendMessage = (message, cb) => cb({ ok: true, paused: false });
-  context.initSiteControls();
-  assert.equal(node('current-site').textContent, 'source.example');
-  assert.equal(node('pause-site').disabled, false);
-});
-
-test('un onglet d’origine fermé laisse les actions de site indisponibles', () => {
-  const { context, node, window } = popupHarness();
-  window.location.href = 'chrome-extension://test/popup.html?sourceTabId=12';
-  node('pause-site').disabled = true;
-  context.chrome.tabs = {
-    query() { assert.fail('aucun autre site ne doit être choisi'); },
-    get(id, cb) { context.chrome.runtime.lastError = { message: 'No tab with id: 12' }; cb(); }
-  };
-  context.chrome.runtime.sendMessage = () => assert.fail('aucune action de site');
-  context.initSiteControls();
-  assert.match(node('site-status').textContent, /onglet d’origine a été fermé/);
-  assert.equal(node('pause-site').disabled, true);
-  assert.equal(node('save-site-rule').disabled, true);
-  assert.equal(node('current-site-mode').disabled, true);
-});
-
-test('un onglet source fermé pendant la lecture de la pause désactive les actions de site', () => {
-  const { context, node, window } = popupHarness();
-  window.location.href = 'chrome-extension://test/popup.html?sourceTabId=12';
-  context.chrome.tabs = {
-    query() { assert.fail('le site ne doit pas venir de la fenêtre de paramètres'); },
-    get(id, cb) { cb({ id, url: 'https://source.example/' }); }
-  };
-  context.chrome.runtime.sendMessage = (message, cb) => {
-    cb(message.type === 'GET_SITE_PAUSE'
-      ? { ok: false, error: 'No tab with id: 12' }
-      : { ok: true });
-  };
-  context.initSiteControls();
-  assert.match(node('site-status').textContent, /onglet d’origine a été fermé/);
-  assert.equal(node('pause-site').disabled, true);
-  assert.equal(node('save-site-rule').disabled, true);
-  assert.equal(node('current-site-mode').disabled, true);
+test('avec un aperçu ouvert, Échap relayé doit provenir de son iframe', async () => {
+  const { context, window, STATE, messages } = await overlayLayoutHarness();
+  const receive = context.chrome.runtime.onMessage.listener;
+  STATE.compactWindowId = 42;
+  STATE.settings.animation = 'none';
+  STATE.currentUrl = 'https://preview.example/';
+  receive({ type: 'FRAME_ESCAPE', requestId: null });
+  assert.equal(STATE.root.classList.contains('peek-visible'), true);
+  let challenge;
+  STATE.iframe.contentWindow = { postMessage(message) { challenge = message.requestId; } };
+  window.listeners.message({
+    source: STATE.iframe.contentWindow, origin: 'https://preview.example',
+    data: { source: 'peek-preview', type: 'PEEK_FRAME_READY' }
+  });
+  receive({ type: 'FRAME_ESCAPE', requestId: challenge });
+  assert.equal(messages.length, 0);
+  assert.equal(STATE.root.classList.contains('peek-visible'), false);
 });
 
 function popupNavigation(harness) {
-  const keys = ['general', 'appearance', 'sites', 'data'];
+  const keys = ['general', 'appearance', 'data'];
   const buttons = keys.map(section => Object.assign(element(), {
     dataset: { section }, focus() { this.focused = true; }
   }));
@@ -1413,21 +1707,21 @@ test('les rubriques se parcourent au clavier avec sélection et focus synchronis
   let prevented = false;
   buttons[0].listeners.keydown({ key: 'ArrowLeft', preventDefault() { prevented = true; } });
   assert.equal(prevented, true);
-  assert.equal(buttons[3].focused, true);
-  assert.equal(buttons[3]['aria-selected'], 'true');
-  assert.equal(buttons[3].tabIndex, 0);
+  assert.equal(buttons[2].focused, true);
+  assert.equal(buttons[2]['aria-selected'], 'true');
+  assert.equal(buttons[2].tabIndex, 0);
   assert.equal(buttons[0].tabIndex, -1);
-  assert.equal(sections[3].hidden, false);
+  assert.equal(sections[2].hidden, false);
   assert.equal(sections[0].hidden, true);
   assert.equal(harness.node('appearance-preview').hidden, true);
   assert.equal(harness.node('settings-workspace').dataset.section, 'data');
-  buttons[3].listeners.keydown({ key: 'Home', preventDefault() {} });
+  buttons[2].listeners.keydown({ key: 'Home', preventDefault() {} });
   assert.equal(sections[0].hidden, false);
   buttons[0].listeners.keydown({ key: 'End', preventDefault() {} });
-  assert.equal(sections[3].hidden, false);
+  assert.equal(sections[2].hidden, false);
   buttons[1].listeners.click();
   assert.equal(sections[1].hidden, false);
-  assert.equal(sections[3].hidden, true);
+  assert.equal(sections[2].hidden, true);
   assert.equal(harness.node('appearance-preview').hidden, false);
   assert.equal(harness.node('settings-workspace').dataset.section, 'appearance');
   buttons[0].listeners.click();
@@ -1461,12 +1755,10 @@ test('annuler restaure les réglages sauvegardés et la miniature sans écriture
   node('backdropIntensitySlider').listeners.input();
   context.saveSettings();
   form.elements.position.value = 'bottomRight';
-  form.elements.domainRules.value = 'example.com = blocked';
   node('backdropIntensitySlider').value = '20';
   node('backdropIntensitySlider').listeners.input();
   node('discard-changes').listeners.click();
   assert.equal(form.elements.position.value, 'topLeft');
-  assert.equal(form.elements.domainRules.value, '');
   assert.equal(Number(node('backdropIntensitySlider').value), 82);
   assert.equal(writes.length, 1);
 });
@@ -1482,67 +1774,54 @@ test('une sauvegarde échouée ne change pas les réglages restaurés par Annule
   assert.equal(node('settings-form').elements.openMode.value, original);
 });
 
-test('éditeur de règles : validation, doublon, modification, suppression et annulation', () => {
-  const { context, node, writes } = popupHarness();
-  node('rule-domain').value = 'https://Docs.Example.com/page';
-  node('rule-mode').value = 'compact';
-  assert.equal(context.applyDomainRuleEdit(), true);
-  assert.equal(node('settings-form').elements.domainRules.value, 'docs.example.com = compact');
-  node('rule-domain').value = '*.docs.example.com';
-  assert.equal(context.applyDomainRuleEdit(), false);
-  assert.match(node('rule-error').textContent, /existe déjà/);
-  node('rule-domain').value = '-invalid.example';
-  assert.equal(context.applyDomainRuleEdit(), false);
-  const list = node('domain-rules-list');
-  list.children[0].children[1].listeners.click();
-  node('rule-domain').value = 'example.com';
-  node('rule-mode').value = 'blocked';
-  assert.equal(context.applyDomainRuleEdit(), true);
-  assert.equal(node('settings-form').elements.domainRules.value, 'example.com = blocked');
-  context.saveSettings();
-  list.children[0].children[2].listeners.click();
-  assert.equal(node('settings-form').elements.domainRules.value, '');
-  node('discard-changes').listeners.click();
-  assert.equal(node('settings-form').elements.domainRules.value, 'example.com = blocked');
-  assert.equal(writes.length, 1);
+test('le résultat de copie est annoncé et la copie manuelle utilise l’adresse actuelle', async () => {
+  const { context, STATE, window } = await overlayLayoutHarness();
+  STATE.currentUrl = 'https://preview.example/article?state=1';
+  STATE.copyStatus = element();
+  STATE.copyManualButton = element();
+  const prompts = [];
+  window.prompt = (message, value) => prompts.push(value);
+
+  for (const clipboard of [undefined, {
+    async writeText() { throw new Error('Clipboard refused'); }
+  }]) {
+    context.navigator = { clipboard };
+    await context.testApi.copyCurrentUrl();
+    assert.match(STATE.copyStatus.textContent, /Impossible de copier/);
+    assert.equal(STATE.copyManualButton.hidden, false);
+  }
+  context.testApi.openManualCopy();
+  assert.deepEqual(prompts, [STATE.currentUrl]);
+
+  const copied = [];
+  context.navigator = { clipboard: { async writeText(url) { copied.push(url); } } };
+  await context.testApi.copyCurrentUrl();
+  assert.deepEqual(copied, [STATE.currentUrl]);
+  assert.equal(STATE.copyStatus.textContent, 'URL copiée.');
+  assert.equal(STATE.copyManualButton.hidden, true);
+  context.testApi.openManualCopy();
+  assert.equal(prompts.length, 1);
 });
 
-test('sauvegarder valide aussi une règle encore saisie dans l’éditeur', () => {
-  const { context, node, writes } = popupHarness();
-  node('rule-domain').value = 'invalid domain';
-  context.saveSettings();
-  assert.equal(writes.length, 0);
-  node('rule-domain').value = 'example.com';
-  node('rule-mode').value = 'overlay';
-  context.saveSettings();
-  assert.equal(writes[0].domainRules, 'example.com = overlay');
-});
-
-test('le site courant affiche la règle héritée, puis sa règle spécifique', () => {
-  const { context, node } = popupHarness();
-  context.chrome.tabs = { query(options, cb) { cb([{ id: 12, url: 'https://docs.example.com/page' }]); } };
-  context.chrome.runtime.sendMessage = (message, cb) => cb({ ok: true, paused: false });
-  node('settings-form').elements.domainRules.value = 'example.com = compact';
-  context.initSiteControls();
-  assert.match(node('effective-site-rule').textContent, /héritée du domaine parent/);
-  node('rule-domain').value = 'docs.example.com';
-  node('rule-mode').value = 'blocked';
-  context.applyDomainRuleEdit();
-  assert.match(node('effective-site-rule').textContent, /Désactivé/);
-  assert.doesNotMatch(node('effective-site-rule').textContent, /héritée/);
-});
-
-test('une règle rapide sauvegardée préserve les autres règles encore en brouillon', () => {
-  const { context, node } = popupHarness();
-  context.chrome.tabs = { query(options, cb) { cb([{ id: 12, url: 'https://site.example/page' }]); } };
-  context.chrome.runtime.sendMessage = (message, cb) => cb({ ok: true, paused: false, domainRules: 'site.example = compact' });
-  context.initSiteControls();
-  node('settings-form').elements.domainRules.value = 'draft.example = blocked';
-  node('current-site-mode').value = 'compact';
-  node('save-site-rule').listeners.click();
-  assert.match(node('settings-form').elements.domainRules.value, /draft.example = blocked/);
-  node('discard-changes').listeners.click();
-  assert.equal(node('settings-form').elements.domainRules.value, 'site.example = compact');
+test('un refus de copie reçu après navigation laisse le nouvel aperçu intact', async () => {
+  const { context, STATE } = await overlayLayoutHarness();
+  STATE.currentUrl = 'https://preview.example/one';
+  STATE.previewHistory = [STATE.currentUrl];
+  STATE.previewHistoryIndex = 0;
+  STATE.title = element();
+  STATE.urlLabel = element();
+  STATE.copyStatus = element();
+  STATE.copyManualButton = element();
+  let reject;
+  context.navigator = { clipboard: { writeText() {
+    return new Promise((resolve, fail) => { reject = fail; });
+  } } };
+  const copying = context.testApi.copyCurrentUrl();
+  context.testApi.recordPreviewNavigation('https://preview.example/two');
+  reject(new Error('Clipboard refused'));
+  await copying;
+  assert.equal(STATE.copyStatus.textContent, '');
+  assert.equal(STATE.copyManualButton.hidden, true);
 });
 
 test('ouvrir dans un onglet ferme toujours l’aperçu après succès, même épinglé', async () => {
@@ -1584,26 +1863,30 @@ test('une réponse ancienne ne ferme pas un nouvel aperçu, et un échec est sig
   assert.equal(STATE.currentUrl, 'https://example.com/three');
 });
 
-test('annuler une suppression de règle conserve les autres ajouts', () => {
-  const { context, node } = popupHarness();
-  node('rule-domain').value = 'one.example';
-  context.applyDomainRuleEdit();
-  node('domain-rules-list').children[0].children[2].listeners.click();
-  assert.equal(node('undo-notice').hidden, false);
-  node('rule-domain').value = 'two.example'; context.applyDomainRuleEdit();
-  node('undo-delete').listeners.click();
-  assert.match(node('settings-form').elements.domainRules.value, /one.example/);
-  assert.match(node('settings-form').elements.domainRules.value, /two.example/);
-  assert.equal(node('undo-notice').hidden, true);
-});
-
-test('annuler une suppression ne remplace pas une nouvelle règle du même domaine', () => {
-  const { context, node } = popupHarness();
-  node('rule-domain').value = 'example.com'; context.applyDomainRuleEdit();
-  node('domain-rules-list').children[0].children[2].listeners.click();
-  node('rule-domain').value = 'example.com'; node('rule-mode').value = 'blocked'; context.applyDomainRuleEdit();
-  node('undo-delete').listeners.click();
-  assert.equal(node('settings-form').elements.domainRules.value, 'example.com = blocked');
+test('une réponse de règle reçue après une navigation ne remplace pas l’état du nouvel aperçu', async () => {
+  const { context, STATE } = await overlayLayoutHarness();
+  const button = element(), status = element(), select = { value: 'compact' }, host = element();
+  const originalQuery = STATE.root.querySelector;
+  Object.assign(STATE, { currentUrl: 'https://target.example/article', title: element(),
+    urlLabel: element(), settingsButton: element() });
+  STATE.root.querySelector = selector => ({
+    '.peek-site-save': button, '.peek-site-status': status, '.peek-site-mode': select,
+    '.peek-site-host': host
+  }[selector] || originalQuery(selector));
+  let reply;
+  context.chrome.runtime.sendMessage = (message, callback) => {
+    assert.equal(message.url, 'https://target.example/article');
+    reply = callback;
+  };
+  context.testApi.savePreviewSiteRule();
+  assert.equal(button.disabled, true);
+  STATE.settings.openMode = 'overlay';
+  context.testApi.openPreview({ textContent: 'Autre lien' }, new URL('https://target.example/other'));
+  STATE.settings.domainRules = 'target.example = blocked';
+  reply({ ok: true, hostname: 'target.example', domainRules: 'target.example = compact' });
+  assert.equal(button.disabled, false);
+  assert.equal(status.textContent, '');
+  assert.equal(STATE.settings.domainRules, 'target.example = blocked');
 });
 
 test('annuler une suppression de thème restaure sa palette et sa persistance', () => {
@@ -1618,14 +1901,14 @@ test('annuler une suppression de thème restaure sa palette et sa persistance', 
   assert.equal(context.getFormSettings().savedThemes.length, 1);
 });
 
-test('le bouton de rétablissement expire et disparaît après sauvegarde', () => {
+test('le bouton de rétablissement d’un thème expire', () => {
   const { context, node, timers } = popupHarness();
-  node('rule-domain').value = 'example.com'; context.applyDomainRuleEdit();
-  node('domain-rules-list').children[0].children[2].listeners.click();
+  node('theme-name').value = 'Lecture'; node('save-theme').listeners.click();
+  node('delete-theme').listeners.click();
   const expire = [...timers.values()].find(fn => fn.name === 'clearDeletionUndo');
   assert.ok(expire); expire();
   node('undo-delete').listeners.click();
-  assert.equal(node('settings-form').elements.domainRules.value, '');
+  assert.equal(context.getFormSettings().savedThemes.length, 0);
   assert.equal(node('undo-notice').hidden, true);
 });
 
@@ -1637,13 +1920,24 @@ test('la reprise de lecture est inactive dans les iframes ordinaires et respecte
   window.clearInterval = id => intervals.delete(id);
   window.scrollX = 0; window.scrollY = 0;
   window.scrollTo = (x, y) => { window.scrollX = x; window.scrollY = y; };
+  assert.equal(messages[0].type, 'PEEK_FRAME_READY');
+  assert.equal(Object.hasOwn(messages[0], 'url'), false);
   const requests = [];
-  context.chrome.runtime.sendMessage = (message, cb) => { requests.push(message); cb({ ok: true, position: { x: 0, y: 350 } }); };
+  let accepted = false;
+  context.chrome.runtime.sendMessage = (message, cb) => {
+    requests.push(message);
+    cb({ ok: accepted, position: { x: 0, y: 350 } });
+  };
   window.listeners.scroll();
   assert.equal(requests.length, 0);
-  window.listeners.message({ source: {}, data: { source: 'peek-preview-host', type: 'ACTIVATE_READING_POSITION' } });
+  window.listeners.message({ source: {}, data: { source: 'peek-preview-host', type: 'SYNC_PREVIEW_FRAME', requestId: 'a'.repeat(32) } });
   assert.equal(requests.length, 0);
-  window.listeners.message({ source: window.top, data: { source: 'peek-preview-host', type: 'ACTIVATE_READING_POSITION' } });
+  const challenge = { source: window.top, data: { source: 'peek-preview-host', type: 'SYNC_PREVIEW_FRAME', requestId: 'a'.repeat(32) } };
+  window.listeners.message(challenge);
+  assert.deepEqual(requests.map(message => message.type), ['REPORT_PREVIEW_FRAME']);
+  assert.equal(window.scrollY, 0);
+  accepted = true;
+  window.listeners.message(challenge);
   assert.equal(window.scrollY, 350);
   window.scrollY = 600; window.listeners.scroll();
   window.listeners.pagehide();
@@ -1658,8 +1952,11 @@ test('la restauration différée ne reprend pas après une intervention de l’u
   window.setInterval = () => 1; window.clearInterval = () => {};
   let complete; let scrolls = 0;
   window.scrollTo = () => { scrolls++; };
-  context.chrome.runtime.sendMessage = (message, cb) => { complete = cb; };
-  window.listeners.message({ source: window.top, data: { source: 'peek-preview-host', type: 'ACTIVATE_READING_POSITION' } });
+  context.chrome.runtime.sendMessage = (message, cb) => {
+    if (message.type === 'REPORT_PREVIEW_FRAME') cb({ ok: true });
+    else complete = cb;
+  };
+  window.listeners.message({ source: window.top, data: { source: 'peek-preview-host', type: 'SYNC_PREVIEW_FRAME', requestId: 'a'.repeat(32) } });
   window.listeners.wheel();
   complete({ ok: true, position: { x: 0, y: 1000 } });
   assert.equal(scrolls, 0);
@@ -1674,15 +1971,6 @@ test('une restauration de thème échouée conserve la possibilité de réessaye
   assert.equal(context.getFormSettings().savedThemes.length, 0);
   assert.equal(node('undo-notice').hidden, false);
   assert.match(node('status').textContent, /Échec/);
-});
-
-test('sauvegarder la suppression d’une règle termine son annulation temporaire', () => {
-  const { context, node } = popupHarness();
-  node('rule-domain').value = 'example.com'; context.applyDomainRuleEdit();
-  node('domain-rules-list').children[0].children[2].listeners.click();
-  context.saveSettings(); node('undo-delete').listeners.click();
-  assert.equal(node('settings-form').elements.domainRules.value, '');
-  assert.equal(node('undo-notice').hidden, true);
 });
 
 test('ouvrir dans un onglet retire immédiatement l’aperçu animé, sans attendre les minuteries de l’onglet source', async () => {
@@ -1756,23 +2044,15 @@ test('notifications actives : un champ local garde sa référence et Réapplique
   assert.equal(backend.data.position, 'center');
 });
 
-test('notifications actives : conflits par domaine et par thème, sans bloquer les autres entrées', () => {
-  for (const kind of ['domain', 'theme']) {
-    const backend = settingsBackend(kind === 'domain' ? { domainRules: 'same.example = overlay' } : {
-      savedThemes: [{ id: 'shared', name: 'Original', colors: { customAccent: '#111111' } }]
-    });
-    const a = popupHarness(backend), b = popupHarness(backend);
-    if (kind === 'domain') {
-      a.node('settings-form').elements.domainRules.value = 'same.example = compact';
-      b.node('settings-form').elements.domainRules.value = 'same.example = blocked\nother.example = blocked';
-    } else {
-      vm.runInContext('savedThemesDraft[0].colors.customAccent = "#222222"', a.context);
-      vm.runInContext('savedThemesDraft[0].colors.customAccent = "#333333"', b.context);
-    }
-    b.context.saveSettings(); a.context.saveSettings();
-    assert.equal(a.node('conflict-notice').hidden, false, kind);
-    if (kind === 'domain') assert.match(a.node('settings-form').elements.domainRules.value, /other.example = blocked/);
-  }
+test('notifications actives : une modification concurrente du même thème signale un conflit', () => {
+  const backend = settingsBackend({
+    savedThemes: [{ id: 'shared', name: 'Original', colors: { customAccent: '#111111' } }]
+  });
+  const a = popupHarness(backend), b = popupHarness(backend);
+  vm.runInContext('savedThemesDraft[0].colors.customAccent = "#222222"', a.context);
+  vm.runInContext('savedThemesDraft[0].colors.customAccent = "#333333"', b.context);
+  b.context.saveSettings(); a.context.saveSettings();
+  assert.equal(a.node('conflict-notice').hidden, false);
 });
 
 test('une requête unique préserve les changements du même champ et les éditeurs pendant sa réponse', () => {
@@ -1781,16 +2061,12 @@ test('une requête unique préserve les changements du même champ et les édite
   p.node('settings-form').elements.position.value = 'topLeft'; p.context.saveSettings(); p.context.saveSettings();
   assert.equal(pending.length, 1);
   p.node('settings-form').elements.position.value = 'bottomRight';
-  p.node('settings-form').elements.domainList.value = 'draft.example';
-  p.node('rule-domain').value = 'unfinished.example'; p.node('theme-name').value = 'Mon thème';
+  p.node('theme-name').value = 'Mon thème';
   send(...pending.shift());
   assert.equal(p.backend.data.position, 'topLeft');
   assert.equal(p.node('settings-form').elements.position.value, 'bottomRight');
-  assert.equal(p.node('settings-form').elements.domainList.value, 'draft.example');
-  assert.equal(p.node('rule-domain').value, 'unfinished.example');
   assert.equal(p.node('theme-name').value, 'Mon thème');
   assert.equal(p.node('conflict-notice').hidden, true);
-  p.node('rule-domain').value = '';
   p.context.saveSettings(); send(...pending.shift());
   assert.equal(p.backend.data.position, 'bottomRight');
 });
@@ -1800,46 +2076,6 @@ test('un nom de thème reste saisi pendant une notification externe sans rapport
   a.node('theme-name').value = 'Lecture';
   b.node('settings-form').elements.openMode.value = 'compact'; b.context.saveSettings();
   assert.equal(a.node('theme-name').value, 'Lecture');
-});
-
-test('fermer la source efface le contexte privé et ignore les réponses tardives', () => {
-  for (const phase of ['init', 'pause', 'rule']) {
-    const p = popupHarness(); let removed, complete;
-    p.window.location.href = 'chrome-extension://test/popup.html?sourceTabId=12';
-    p.context.chrome.tabs = { query() {}, get(id, cb) { cb({ id, url: 'https://private-test.example/' }); },
-      onRemoved: { addListener(listener) { removed = listener; } } };
-    p.context.chrome.runtime.sendMessage = (message, cb) => {
-      if (phase === 'init' || message.type !== 'GET_SITE_PAUSE') complete = cb;
-      else cb({ ok: true, paused: false });
-    };
-    p.context.initSiteControls();
-    if (phase === 'pause') p.node('pause-site').listeners.click();
-    if (phase === 'rule') p.node('save-site-rule').listeners.click();
-    removed(12); complete({ ok: true, paused: true, domainRules: 'private-test.example = compact' });
-    assert.equal(p.node('current-site').textContent, '');
-    assert.equal(p.node('effective-site-rule').textContent, '');
-    assert.equal(p.node('pause-site').disabled, true);
-    assert.equal(p.node('save-site-rule').disabled, true);
-    assert.equal(p.node('current-site-mode').disabled, true);
-  }
-});
-
-test('une règle rapide n’acquitte pas les conflits des autres domaines', () => {
-  const backend = settingsBackend({ domainRules: 'other.example = overlay' }), a = popupHarness(backend);
-  a.context.chrome.tabs = { query(options, cb) { cb([{ id: 1, url: 'https://site.example/' }]); } };
-  a.context.chrome.runtime.sendMessage = (message, cb) => {
-    if (message.type === 'GET_SITE_PAUSE') cb({ ok: true, paused: false });
-    else if (message.type === 'SET_DOMAIN_RULE') {
-      const result = backend.applyMutation({ domainRules: [{ domain: 'site.example', mode: 'compact' }] });
-      cb({ ok: true, domainRules: result.settings.domainRules });
-    } else cb({ ok: true, ...backend.applyMutation(message) });
-  };
-  a.context.initSiteControls();
-  a.node('settings-form').elements.domainRules.value = 'other.example = compact';
-  backend.setDirect({ domainRules: 'other.example = blocked' });
-  a.node('save-site-rule').listeners.click(); a.context.saveSettings();
-  assert.equal(a.node('conflict-notice').hidden, false);
-  assert.match(backend.data.domainRules, /other.example = blocked/);
 });
 
 test('un nom propre suit un renommage externe mais une saisie numérique partielle reste intacte', () => {
@@ -1874,48 +2110,27 @@ test('import, reset et thème préservent les éditeurs et les champs modifiés 
     const p = popupHarness(), send = p.context.chrome.runtime.sendMessage; let reply;
     p.context.chrome.runtime.sendMessage = (message, cb) => send(message, response => { reply = () => cb(response); });
     if (action === 'import') p.node('import-file').listeners.change({ target: { files: [{ contents: '{"openMode":"compact"}' }] } });
-    if (action === 'reset') p.node('reset').listeners.click();
+    if (action === 'reset') {
+      p.node('reset').listeners.click();
+      p.node('confirm-reset').listeners.click();
+    }
     if (action === 'theme') { p.node('theme-name').value = 'Lecture'; p.node('save-theme').listeners.click(); }
-    p.node('settings-form').elements.domainList.value = 'later.example';
-    p.node('rule-domain').value = 'unfinished.example'; p.node('theme-name').value = 'Nouveau brouillon';
+    p.node('settings-form').elements.position.value = 'topLeft';
+    p.node('theme-name').value = 'Nouveau brouillon';
     reply();
-    assert.equal(p.node('settings-form').elements.domainList.value, 'later.example', action);
-    assert.equal(p.node('rule-domain').value, 'unfinished.example', action);
+    assert.equal(p.node('settings-form').elements.position.value, 'topLeft', action);
     assert.equal(p.node('theme-name').value, 'Nouveau brouillon', action);
   }
 });
 
-test('une réponse de règle rapide retardée conserve les règles plus récentes et libère les erreurs', () => {
-  const backend = settingsBackend(), p = popupHarness(backend); let complete;
-  p.context.chrome.tabs = { query(options, cb) { cb([{ id: 1, url: 'https://site.example/' }]); } };
-  p.context.chrome.runtime.sendMessage = (message, cb) => {
-    if (message.type === 'GET_SITE_PAUSE') cb({ ok: true, paused: false });
-    else if (message.type === 'SET_DOMAIN_RULE') {
-      const result = backend.applyMutation({ domainRules: [{ domain: 'site.example', mode: 'compact' }] });
-      complete = () => cb({ ok: true, domainRules: result.settings.domainRules });
-    } else cb({ ok: true, ...backend.applyMutation(message) });
-  };
-  p.context.initSiteControls(); p.node('save-site-rule').listeners.click();
-  backend.setDirect({ domainRules: 'site.example = compact\nother.example = blocked' });
-  complete();
-  assert.match(p.node('settings-form').elements.domainRules.value, /other.example = blocked/);
-  p.context.chrome.runtime.sendMessage = () => { throw new Error('unavailable'); };
-  p.node('save-site-rule').listeners.click();
-  assert.match(p.node('site-status').textContent, /Impossible/);
-  p.context.chrome.runtime.sendMessage = (message, cb) => cb({ ok: true, ...backend.applyMutation(message) });
-  p.node('settings-form').elements.openMode.value = 'compact'; p.context.saveSettings();
-  assert.equal(backend.data.openMode, 'compact');
-});
-
 test('une confirmation partielle signale les brouillons conservés et retire le toast de succès global', () => {
-  for (const later of ['field', 'rule', 'theme']) {
+  for (const later of ['field', 'theme']) {
     const backend = settingsBackend(), a = popupHarness(backend), b = popupHarness(backend);
     const send = a.context.chrome.runtime.sendMessage; let reply;
     a.context.chrome.runtime.sendMessage = (message, cb) => send(message, response => { reply = () => cb(response); });
     a.node('settings-form').elements.position.value = 'topLeft'; a.context.saveSettings();
     a.node('save-toast').classList.add('save-toast-visible');
     if (later === 'field') a.node('settings-form').elements.position.value = 'center';
-    if (later === 'rule') a.node('rule-domain').value = 'draft.example';
     if (later === 'theme') a.node('theme-name').value = 'Nouveau thème';
     b.node('settings-form').elements.position.value = 'bottomRight'; b.context.saveSettings();
     reply();

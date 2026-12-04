@@ -7,9 +7,11 @@ chaque pull request et manuellement depuis **Actions → Tests et extensions →
 Run workflow**. Il effectue :
 
 1. Les tests sur Node.js 22 et 24, y compris la vérification des ZIP.
-2. La génération Chrome/Firefox et `web-ext lint` pour Firefox.
-3. Les tests d’intégration dans Chromium avec les API d’extension simulées.
-4. Si toutes les vérifications réussissent, la préparation des deux ZIP et du
+2. L’audit du verrouillage npm de `tools/ci` avant l’installation. Un avis
+   de gravité modérée ou supérieure fait échouer le job.
+3. La génération Chrome/Firefox et `web-ext lint` pour Firefox.
+4. Les tests d’intégration dans Chromium avec les API d’extension simulées.
+5. Si toutes les vérifications réussissent, la préparation des deux ZIP et du
    fichier d’empreintes `SHA256SUMS`.
 
 ### Télécharger une version à essayer
@@ -101,8 +103,15 @@ Cette note conserve le contexte de la modification 0.2.1. Pour une installation 
 
 `npm run package` prépare en une commande les dossiers chargeables `dist/chrome`
 et `dist/firefox`, puis les ZIP et `SHA256SUMS` dans `dist/packages`. Les archives
-sont construites dans un dossier temporaire propre; les fichiers périmés déjà
-présents dans `dist/` ne sont pas inclus dans les ZIP. Les ZIP d’anciennes versions
+sont construites à partir de ressources copiées dans un dossier temporaire
+propre. Les deux ZIP sont vérifiés et leurs empreintes calculées avant la
+mise en place. Les fichiers remplacés sont sauvegardés jusqu’à la fin de
+l’opération. En cas d’erreur, le script restaure le lot précédent. Après
+un arrêt brutal, la prochaine génération restaure le lot interrompu avant
+d’en préparer un autre. Cette protection concerne les ZIP et les empreintes.
+Attendre la fin de la commande avant de copier les archives.
+
+Les ZIP d’anciennes versions
 restent disponibles pour trois versions au maximum : la version générée et les
 deux autres versions aux numéros les plus élevés (tri numérique). Chaque version
 comprend les ZIP Chrome et Firefox. Le retrait des ZIP plus anciens intervient
@@ -115,8 +124,8 @@ cette rétention.
 `npm run dev` réalise cette préparation au démarrage et après chaque modification
 d’une ressource applicative copiée, de `manifest.json`, `manifests/firefox.json`,
 `package.json` ou des scripts de build, d’archives et de surveillance. La commande
-doit rester active dans un terminal; `Ctrl+C` l’arrête. Elle nécessite Node.js 22
-ou 24 et `zip`; la vérification des archives nécessite aussi `unzip`.
+doit rester active dans un terminal. `Ctrl+C` l’arrête. Elle nécessite Node.js 22
+ou 24 ainsi que `zip` et `unzip`.
 
 La surveillance regroupe les sauvegardes rapprochées et attend la fin d’une
 génération avant de traiter les changements suivants. Elle détecte les

@@ -47,9 +47,11 @@ Dans chaque page principale, `content.js` demande au démarrage
 `GET_COMPACT_CONTEXT`. Le worker identifie la fenêtre depuis le contexte
 `sender` du navigateur et consulte le suivi des fenêtres compactes, conservé en
 session. Cette demande permet à Échap de fermer une fenêtre compacte après
-navigation selon la préférence enregistrée. Aucune barre n’est injectée dans
-les fenêtres compactes; les iframes et fenêtres ordinaires ne reçoivent pas de
-contexte compact.
+navigation selon la préférence enregistrée. Depuis une iframe, Échap passe par
+la messagerie de l’extension et le document principal du même onglet. Le
+worker vérifie que la demande de fermeture provient du document principal
+d’une fenêtre compacte enregistrée. Aucune barre n’est injectée dans les
+fenêtres compactes.
 
 La vue partagée est retirée. `settings.js` reprend les anciens réglages globaux
 et règles de domaine `split` en `overlay`, y compris à l’import. Le worker ne
@@ -63,11 +65,59 @@ mutation commun.
 
 Chrome utilise `background.service_worker`. Firefox charge `settings.js` puis `background.js` avec `background.scripts`; sa variante adapte les permissions et définit l’identifiant Gecko ainsi que Firefox 140 minimum sur ordinateur. Les opérations d’arrière-plan choisissent `browser` ou `chrome` selon l’environnement.
 
+Le worker identifie Firefox par l’origine `moz-extension:` de la page des
+paramètres. Depuis un onglet privé, Firefox conserve son contexte privé. Chrome
+ouvre les paramètres dans une fenêtre normale et conserve l’identifiant de
+l’onglet d’origine.
+
 Un fichier ajouté au runtime doit être intégré aux manifestes ou au build selon son rôle. Les documents et tests ne doivent jamais être ajoutés aux archives applicatives.
+
+## Navigation de l’aperçu
+
+Le conteneur de l’aperçu porte le rôle de dialogue modal. Il englobe le
+panneau, l’iframe et la barre d’actions. Le panneau reçoit le focus initial
+et la fermeture rend le focus à l’élément actif avant l’ouverture.
+
+Les iframes directes annoncent leur disponibilité via `postMessage`. Le script
+principal vérifie la fenêtre émettrice et adresse une demande d’identification
+à l’iframe de l’aperçu. L’URL de navigation circule via la messagerie de
+l’extension. Le worker vérifie l’origine et cible le document principal de
+l’onglet émetteur. Ce document vérifie l’identifiant de la demande et l’origine
+attendue avant de confirmer le chargement et d’activer la reprise de lecture.
+L’identifiant expire lorsque l’extension charge une URL ou ferme l’aperçu.
+L’en-tête expose seulement le nom d’hôte comme libellé d’adresse.
+
+Les déclencheurs attendent la lecture des préférences et de l’état de pause.
+Une notification de pause reçue pendant cette lecture prime sur la réponse
+initiale. La transition vers une fenêtre compacte reste attachée à son aperçu
+d’origine. Une erreur d’écriture en session après création conserve le
+contexte compact en mémoire et la réponse d’ouverture reste un succès.
 
 ## Stockage et concurrence
 
 Les préférences persistantes et les thèmes utilisent le stockage local de l’extension. Les pauses et positions de lecture utilisent le stockage de session ou le repli mémoire prévu, avec séparation normal/privé pour les données concernées.
+
+La confirmation de réinitialisation conserve la version enregistrée qu’elle
+présente. Le réducteur la compare aux réglages lus dans la file du worker
+avant le remplacement. En cas de conflit, la fenêtre peut ouvrir une
+nouvelle confirmation à partir des valeurs courantes.
+
+La lecture et l’import des règles gardent la première occurrence par domaine
+normalisé. Le même parseur sert à la résolution et aux contrôles de conflit.
+La mise à jour des données anciennes s’effectue à la prochaine écriture
+normale des préférences.
+
+La comparaison des noms d’hôte met en minuscules et retire le point DNS
+final. Elle sert aux règles, aux listes et aux clés de pause. À la lecture,
+les anciennes clés de pause avec un point final sont reconnues dans leur
+partition. La prochaine modification de la pause écrit les clés normalisées.
+
+La règle rapide envoie l’URL prévisualisée. Dans la file des mutations, le
+worker lit les réglages puis vérifie la page de l’onglet source avant
+l’écriture. La destination de la règle reste le domaine prévisualisé.
+L’interface reçoit la règle via la notification de stockage et affiche le
+résultat uniquement pour l’aperçu qui a lancé la demande. L’ancienne
+commande de pause vérifie le nom d’hôte attendu de l’onglet source.
 
 La copie de travail présente à la réorganisation contient déjà une file de mutations des préférences dans le worker. Les fenêtres de paramètres transmettent des modifications et gèrent un état de référence, des brouillons et des conflits. Les corrections de la [revue locale](archives/revue-locale-2026-10-21.md) séparent la dernière version stockée des références des entrées modifiées localement. Une seule mutation de préférences ou de règle rapide est envoyée à la fois par fenêtre; les notifications reçues pendant la requête sont rejouées après sa réponse pour respecter les écritures plus récentes; les réponses réconcilient les entrées soumises en préservant les brouillons ultérieurs. Le réducteur pur `applySettingsMutation`, placé dans `settings.js`, fournit la même validation au worker et aux deux harnais. Les tests simulés ne remplacent pas la validation avec les extensions chargées.
 
@@ -79,11 +129,16 @@ demande une confirmation avant de renvoyer la saisie. Les brouillons restent
 en mémoire de la page et le worker assure la persistance via `MUTATE_SETTINGS`.
 Le panneau ne lit et n’écrit plus de préférences dans le stockage du site.
 
+Pour un lot de règles, le réducteur indexe les entrées par domaine une
+fois. Chaque valeur attendue est comparée à la première règle effective
+au début du lot. Les ajouts et suppressions suivent l’ordre des opérations
+et la liste finale est sérialisée en fin de traitement.
+
 ## Outils, tests et livraison
 
 - `tests/javascript/` contient les tests Node.js, y compris les harnais de worker et d’interface avec API simulées.
 - `tests/browser/check-browser.cjs` sert des pages locales et exécute les scripts avec Playwright; il simule les API d’extension.
-- Le CLI `scripts/package.js` actualise les deux dossiers chargeables, puis génère les ZIP depuis un staging temporaire propre et calcule `SHA256SUMS`. Son API `packageExtensions(output)` produit uniquement les archives dans le dossier demandé.
+- Le CLI `scripts/package.js` actualise les deux dossiers chargeables, puis prépare les ZIP et `SHA256SUMS` dans un dossier temporaire sur le même système de fichiers que la destination. Son API `packageExtensions(output)` produit uniquement les archives dans le dossier demandé. Elle garde une copie des fichiers remplacés jusqu’à la fin et restaure une publication interrompue avant la génération suivante.
 - Après réussite des deux ZIP et de `SHA256SUMS`, la rétention conserve la version générée et les deux autres versions numériquement les plus élevées. Elle ne retire que les fichiers réguliers aux noms stricts des archives générées, sans toucher aux autres ressources ni aux dossiers chargeables.
 - `scripts/watch.js` (`npm run dev`) compare périodiquement les empreintes des seules entrées de génération. Il regroupe les changements et lance un nouveau processus Node.js pour chaque préparation, sans cache des versions. Une seule génération tourne à la fois; les changements reçus pendant son exécution sont traités ensuite. Aucun hook Git ni service système n’est installé.
 - `scripts/release-plan.js` vérifie la cohérence de version, de référence Git et de release avant une éventuelle publication par la CI.

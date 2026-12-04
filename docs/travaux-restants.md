@@ -9,20 +9,36 @@ Les tâches terminées ont été retirées. Le fonctionnement courant des améli
 
 ## Prochaines étapes conseillées
 
+Les deux premiers lots de la revue du 4 décembre couvrent la confidentialité
+des URL d’iframe (S-01), l’ouverture des paramètres dans Chrome privé (B-01),
+l’export en erreur (B-02), les exclusions au démarrage (B-03) et les ouvertures
+compactes concurrentes (B-04). Les doublons importés (B-05) sont traités en
+conservant la première règle de chaque domaine. La règle rapide vérifie
+la page d’origine avant l’écriture (B-06). Une liste d’autorisation
+vide n’autorise aucun domaine par la liste (B-07), et les règles et pauses
+reconnaissent les hôtes avec un point final (B-08). Échap est maintenant
+relayé depuis les iframes de fenêtres compactes (B-09). Les deux boutons de
+fenêtre compacte respectent le réglage de fermeture de l’aperçu (F-01).
+Le dialogue englobe l’iframe et sa barre d’actions (F-02). La copie d’URL
+annonce son résultat et propose un secours manuel (F-03). La réinitialisation
+demande une confirmation et propose un export (F-04). Les trois dépendances
+signalées ont été mises à jour et le workflow contrôle le verrouillage
+avant installation (S-02). La génération des archives reprend un lot
+interrompu (Q-01) et le réducteur indexe les règles une fois par lot (P-01).
+
 La [revue du 6 novembre](revue-code-2026-11-06.md) a identifié six défauts.
 La concurrence du panneau intégré (C1) et le secours dans le stockage du site
-(C2) ont été corrigés localement le 18 novembre. Les sujets ouverts sont la
-source des règles rapides (C3), l’export en erreur (C4), les règles importées
-en double (C5) et Échap depuis une iframe compacte (C7). La liste blanche vide
-reste une décision produit (C6).
+(C2) ont été corrigés localement le 18 novembre. La règle rapide de la
+fenêtre principale (C3) et son éditeur de règles (C5) ont été retirés de
+cette interface. L’export en erreur (C4) et les doublons importés (C5) ont
+été corrigés. Échap depuis une iframe compacte est traité dans B-09 (C7).
+La liste d’autorisation vide est traitée dans B-07 (C6).
 
-1. Valider les corrections existantes et celles de la revue locale, notamment les parcours privés, le redimensionnement et les paramètres concurrents avec les extensions chargées. Le [plan initial archivé](archives/corrections-revue-2026-10-21.md) est réalisé côté code; les essais réels restants sont décrits dans [Vérifications](verifications.md).
-2. Valider la version Firefox dans le navigateur, puis vérifier les archives générées par GitHub Actions.
-3. Fiabiliser l’export en cas d’erreur et la reprise des règles importées en
-   double, puis clarifier la liste d’autorisation vide.
+1. Compléter les [essais avec les extensions chargées](verifications.md#mode-privé-conflits-et-reprise-du-worker-dans-chrome--4-décembre-2026), notamment le parcours au lecteur d’écran et la fermeture d’une fenêtre compacte privée.
+2. Vérifier l’audit du verrouillage et les archives générées par GitHub Actions.
+3. Rendre reproductibles les essais avec l’extension chargée pour les conflits entre fenêtres de paramètres et la reprise du worker.
 
-Le bouton d’annulation et l’interface visuelle des règles par site sont en place.
-Les suppressions de règles et thèmes peuvent être annulées pendant 10 secondes.
+Les suppressions de thèmes peuvent être annulées pendant 10 secondes.
 La reprise de lecture en session et le bouton Réessayer sont disponibles ;
 Nouvel onglet ferme immédiatement l’aperçu au clic, avant la demande d’ouverture.
 Les workflows génèrent les ZIP après validation et publient une release après
@@ -33,15 +49,9 @@ Les profils ne font pas partie du chantier retenu ; leur utilité reste à réé
 ## Fonctionnalités à ajouter
 
 - [ ] **P3 — Profils de réglages (à réévaluer).** Enregistrer, nommer, modifier et supprimer des configurations complètes : thème, taille, position, animations, cadres, ombres et comportements. Permettre de passer d’un profil à l’autre en un clic et de les inclure dans l’export/import. Exemples : Lecture, Travail, Minimaliste.
-- [ ] **P2 — Réinitialiser une rubrique.** Rétablir uniquement les réglages d’Utilisation, d’Apparence ou de Sites, sans effacer les autres préférences ni la bibliothèque de thèmes personnels.
+- [ ] **P2 — Réinitialiser une rubrique.** Rétablir uniquement les réglages d’Utilisation ou d’Apparence, sans effacer les autres préférences ni la bibliothèque de thèmes personnels.
 - [ ] **P2 — Raccourcis des actions personnalisables.** Permettre de modifier ou désactiver les touches pour actualiser, épingler, copier l’URL et ouvrir dans un onglet, en signalant les conflits. Étudier le relais des actions dans l’iframe en préservant la saisie et les raccourcis du site intégré. Le raccourci global est déjà configurable dans le navigateur.
 - [ ] **P2 — Validation Firefox.** La base commune, le manifeste Firefox, les API d'arrière-plan et la génération des deux versions sont en place (`npm run build`). Les tests avec API simulées couvrent Firefox. Confirmer dans Firefox les aperçus, les fenêtres, le stockage, la pause par site, le presse-papiers et les raccourcis, puis tester les fonctions natives selon les API disponibles.
-
-## Comportements à clarifier ou corriger
-
-Ces points ont été reproduits le 1er octobre 2026 en exécutant le code avec des API simulées. Les corrections restent à faire ; cette vérification n’a pas utilisé de navigateur réel.
-
-- [ ] **P2 — Liste d’autorisation vide.** Vérification confirmée : une liste vide, ou composée seulement d’espaces et de virgules, autorise tous les domaines en mode liste d’autorisation. Les règles de domaine explicites restent prioritaires, notamment les règles de blocage. Une liste renseignée filtre correctement les domaines et leurs sous-domaines. Choix recommandé : une liste d’autorisation vide n’autorise aucun domaine via cette liste. Clarifier l’interface et couvrir ce comportement par un test de non-régression.
 
 ## Améliorations techniques et de l’interface
 

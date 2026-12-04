@@ -29,14 +29,15 @@ function storageHarness(initial = {}) {
   };
 }
 
-function loadWorker(storage, { firefox = false } = {}) {
+function loadWorker(storage, { firefox = false, chromeAlias = false } = {}) {
   const event = () => ({ addListener(listener) { this.listener = listener; } });
   let nextWindow = 10;
   const sent = [];
   const createdWindows = [];
   const chrome = {
     storage: { session: storage.session },
-    runtime: { onInstalled: event(), onMessage: event(), getURL: name => `chrome-extension://test/${name}` },
+    runtime: { onInstalled: event(), onMessage: event(), getURL: name =>
+      new URL(name, firefox ? 'moz-extension://test/' : 'chrome-extension://test/').href },
     action: { onClicked: event() },
     contextMenus: { onClicked: event() },
     commands: { onCommand: event() },
@@ -60,7 +61,9 @@ function loadWorker(storage, { firefox = false } = {}) {
       async sendMessage(id, message) { sent.push({ id, ...message }); }
     }
   };
-  const context = vm.createContext(firefox ? { browser: chrome, URL } : { chrome, URL });
+  const globals = firefox ? { browser: chrome, URL } : { chrome, URL };
+  if (chromeAlias) globals.browser = chrome;
+  const context = vm.createContext(globals);
   const loadScript = name => vm.runInContext(
     fs.readFileSync(path.join(__dirname, '..', '..', name), 'utf8'), context
   );
@@ -156,7 +159,7 @@ test('un refus de fenêtre compacte privée n’ouvre pas de fenêtre normale de
 });
 
 test('les paramètres d’un onglet privé Chrome s’ouvrent dans une fenêtre normale avec le bon sourceTabId', async () => {
-  const worker = settingsWindowHarness({ left: 100, top: 50, width: 1400, height: 900 });
+  const worker = settingsWindowHarness({ left: 100, top: 50, width: 1400, height: 900 }, null, { chromeAlias: true });
   await worker.api.openSettingsWindow({ id: 12, windowId: 7, incognito: true });
   assert.equal(worker.creations[0].incognito, false);
   assert.equal(worker.creations[0].url, 'chrome-extension://test/popup.html?sourceTabId=12');
@@ -167,9 +170,24 @@ test('les paramètres d’un onglet privé Chrome s’ouvrent dans une fenêtre 
   assert.equal(worker.updates.length, 1);
 });
 
+test('le rapport d’une iframe reste dans le même onglet et vise le document principal', async () => {
+  const { chrome } = loadWorker(storageHarness());
+  const calls = [];
+  chrome.tabs.sendMessage = async (...args) => { calls.push(structuredClone(args)); return { ok: true }; };
+  const request = { type: 'REPORT_PREVIEW_FRAME', requestId: '1'.repeat(32), url: 'https://preview.example/article?state=1' };
+  const sender = { tab: { id: 12 }, frameId: 3, url: 'https://preview.example/article' };
+  const report = context => new Promise(resolve => chrome.runtime.onMessage.listener(request, context, resolve));
+  assert.equal((await report({ ...sender, frameId: 0 })).ok, false);
+  assert.equal((await report({ ...sender, url: 'https://other.example/' })).ok, false);
+  assert.equal(calls.length, 0);
+  assert.equal((await report(sender)).ok, true);
+  assert.deepEqual(calls, [[12, {
+    type: 'PREVIEW_FRAME_REPORTED', requestId: request.requestId, url: request.url
+  }, { frameId: 0 }]]);
+});
+
 test('les paramètres Firefox conservent le contexte privé de l’onglet source', async () => {
   const worker = settingsWindowHarness({ left: 0, top: 0, width: 1400, height: 900 }, null, { firefox: true });
-  worker.chrome.runtime.getURL = name => `moz-extension://test/${name}`;
   await worker.api.openSettingsWindow({ id: 12, windowId: 7, incognito: true });
   assert.equal(worker.creations[0].incognito, true);
   assert.equal(worker.creations[0].url, 'moz-extension://test/popup.html?sourceTabId=12');
@@ -213,6 +231,22 @@ test('deux ouvertures simultanées restent reconnues après redémarrage du work
     assert.equal(await restarted.api.isCompactTab(tabId), true);
   }
   assert.equal(await restarted.api.isCompactWindow(99), false);
+});
+
+test('une fenêtre compacte déjà créée reste un succès si son inscription en session échoue', async () => {
+  const storage = storageHarness();
+  const { api, chrome, createdWindows } = loadWorker(storage);
+  storage.failNextWrite();
+  const sender = { tab: { windowId: 7, incognito: true } };
+  const opened = await new Promise(resolve => chrome.runtime.onMessage.listener(
+    { type: 'OPEN_COMPACT_WINDOW', ...request }, sender, resolve
+  ));
+  assert.equal(opened.ok, true);
+  assert.equal(createdWindows.length, 1);
+  assert.equal(createdWindows[0].incognito, true);
+  assert.equal(await api.isCompactWindow(opened.windowId), true);
+  assert.equal(await api.isCompactTab(opened.tabId), true);
+  assert.deepEqual(storage.snapshot(), {});
 });
 
 test('une page prête retrouve sa fenêtre compacte après redirection et redémarrage du worker', async () => {
@@ -260,8 +294,8 @@ test('les événements de fermeture et la fermeture explicite sont idempotents',
   const { api, chrome } = loadWorker(storage);
   await Promise.all([api.openCompactWindow(request, {}), api.openCompactWindow(request, {})]);
   await Promise.all([
-    api.closeCompactWindow({ windowId: 10 }, {}),
-    api.closeCompactWindow({ windowId: 11 }, {})
+    api.closeCompactWindow({ windowId: 10 }, { tab: { windowId: 10 }, frameId: 0 }),
+    api.closeCompactWindow({ windowId: 11 }, { tab: { windowId: 11 }, frameId: 0 })
   ]);
   // A late duplicate removal must not resurrect either entry.
   chrome.windows.onRemoved.listener(10);
@@ -270,6 +304,32 @@ test('les événements de fermeture et la fermeture explicite sont idempotents',
   assert.equal(await api.isCompactWindow(11), false);
   assert.equal(await api.isCompactTab(110), false);
   assert.deepEqual(storage.snapshot(), {});
+});
+
+test('Échap depuis une iframe est relayé au document principal de son propre onglet', async () => {
+  const { chrome } = loadWorker(storageHarness());
+  const calls = [];
+  chrome.tabs.sendMessage = async (...args) => { calls.push(structuredClone(args)); };
+  const request = { type: 'ESCAPE_FROM_FRAME', requestId: null, tabId: 42 };
+  const listener = chrome.runtime.onMessage.listener;
+  assert.equal(listener(request, { tab: { id: 100 }, frameId: 0 }, () => {}), false);
+  assert.equal(listener(request, { frameId: 3 }, () => {}), false);
+  assert.equal(calls.length, 0);
+  const response = await new Promise(resolve => listener(request, { tab: { id: 100 }, frameId: 3 }, resolve));
+  assert.equal(response.ok, true);
+  assert.deepEqual(calls, [[100, { type: 'FRAME_ESCAPE', requestId: null }, { frameId: 0 }]]);
+});
+
+test('la fermeture compacte exige le document principal de la fenêtre concernée', async () => {
+  const { api, chrome } = loadWorker(storageHarness({ 10: 100, 11: 110 }));
+  const removed = [];
+  chrome.windows.remove = async windowId => { removed.push(windowId); };
+  const fromCompact = { tab: { windowId: 10 }, frameId: 0 };
+  assert.equal(await api.closeCompactWindow({ windowId: 11 }, fromCompact), false);
+  assert.equal(await api.closeCompactWindow({ windowId: 10 }, { ...fromCompact, frameId: 2 }), false);
+  assert.equal(await api.closeCompactWindow({ windowId: 10 }, { tab: { windowId: 7 }, frameId: 0 }), false);
+  assert.equal(await api.closeCompactWindow({ windowId: 10 }, fromCompact), true);
+  assert.deepEqual(removed, [10]);
 });
 
 test('la lecture attend les ajouts et suppressions déjà en cours', async () => {
@@ -331,6 +391,8 @@ test('le worker ignore une ancienne demande de vue partagée sans ouvrir d’ong
   assert.equal(handled, false);
 });
 
+const previewSource = { tab: { id: 1 }, frameId: 0, url: 'https://example.com/a' };
+
 function siteHarness(options) {
   const worker = loadWorker(storageHarness(), options);
   const session = {};
@@ -361,7 +423,7 @@ function siteHarness(options) {
 
 test('la pause se propage aux onglets du même site et survit au redémarrage du worker', async () => {
   const { chrome, sent, message, configure } = siteHarness();
-  const result = await message({ type: 'SET_SITE_PAUSE', tabId: 1, paused: true });
+  const result = await message({ type: 'SET_SITE_PAUSE', tabId: 1, expectedHostname: 'example.com', paused: true });
   assert.equal(result.ok, true);
   assert.equal(result.paused, true);
   assert.deepEqual(sent.map(item => item.id), [1, 2]);
@@ -371,7 +433,7 @@ test('la pause se propage aux onglets du même site et survit au redémarrage du
   assert.equal(state.paused, true);
   assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 3 })).paused, false);
   assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 4 })).paused, false);
-  await message({ type: 'SET_SITE_PAUSE', tabId: 1, paused: false });
+  await message({ type: 'SET_SITE_PAUSE', tabId: 1, expectedHostname: 'example.com', paused: false });
   assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 2 })).paused, false);
   assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 5 })).ok, false);
   // Content scripts must act on their own tab, not a supplied alternate tab ID.
@@ -380,18 +442,18 @@ test('la pause se propage aux onglets du même site et survit au redémarrage du
 
 test('la pause d’un site privé reste séparée de la pause normale du même domaine', async () => {
   const { message } = siteHarness();
-  await message({ type: 'SET_SITE_PAUSE', tabId: 4, paused: true });
+  await message({ type: 'SET_SITE_PAUSE', tabId: 4, expectedHostname: 'example.com', paused: true });
   assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 4 })).paused, true);
   assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 1 })).paused, false);
-  await message({ type: 'SET_SITE_PAUSE', tabId: 1, paused: true });
+  await message({ type: 'SET_SITE_PAUSE', tabId: 1, expectedHostname: 'example.com', paused: true });
   assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 4 })).paused, true);
-  await message({ type: 'SET_SITE_PAUSE', tabId: 4, paused: false });
+  await message({ type: 'SET_SITE_PAUSE', tabId: 4, expectedHostname: 'example.com', paused: false });
   assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 1 })).paused, true);
 });
 
 test('une pause demandée pour un onglet disparu échoue sans toucher un autre onglet', async () => {
   const { message, sent } = siteHarness();
-  const response = await message({ type: 'SET_SITE_PAUSE', tabId: 999, paused: true });
+  const response = await message({ type: 'SET_SITE_PAUSE', tabId: 999, expectedHostname: 'example.com', paused: true });
   assert.equal(response.ok, false);
   assert.match(response.error, /fermé/);
   assert.deepEqual(sent, []);
@@ -400,8 +462,8 @@ test('une pause demandée pour un onglet disparu échoue sans toucher un autre o
 test('les changements de pause concurrents ne perdent pas de site', async () => {
   const { message } = siteHarness();
   await Promise.all([
-    message({ type: 'SET_SITE_PAUSE', tabId: 1, paused: true }),
-    message({ type: 'SET_SITE_PAUSE', tabId: 3, paused: true })
+    message({ type: 'SET_SITE_PAUSE', tabId: 1, expectedHostname: 'example.com', paused: true }),
+    message({ type: 'SET_SITE_PAUSE', tabId: 3, expectedHostname: 'sub.example.com', paused: true })
   ]);
   assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 1 })).paused, true);
   assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 3 })).paused, true);
@@ -410,27 +472,89 @@ test('les changements de pause concurrents ne perdent pas de site', async () => 
 test('les règles rapides sont fusionnées avec les dernières règles enregistrées', async () => {
   const { message, local } = siteHarness();
   await Promise.all([
-    message({ type: 'SET_DOMAIN_RULE', url: 'https://example.com/path', mode: 'compact' }),
-    message({ type: 'SET_DOMAIN_RULE', url: 'https://sub.example.com/', mode: 'overlay' })
+    message({ type: 'SET_DOMAIN_RULE', url: 'https://example.com/path', mode: 'compact' }, previewSource),
+    message({ type: 'SET_DOMAIN_RULE', url: 'https://sub.example.com/', mode: 'overlay' }, previewSource)
   ]);
   assert.match(local.domainRules, /other.example = overlay/);
   assert.match(local.domainRules, /example.com = compact/);
   assert.match(local.domainRules, /sub.example.com = overlay/);
-  await message({ type: 'SET_DOMAIN_RULE', url: 'https://sub.example.com/', mode: 'default' });
+  await message({ type: 'SET_DOMAIN_RULE', url: 'https://sub.example.com/', mode: 'default' }, previewSource);
   assert.doesNotMatch(local.domainRules, /sub.example/);
-  assert.equal((await message({ type: 'SET_DOMAIN_RULE', url: 'javascript:alert(1)', mode: 'blocked' })).ok, false);
+  assert.equal((await message({ type: 'SET_DOMAIN_RULE', url: 'javascript:alert(1)', mode: 'blocked' }, previewSource)).ok, false);
+});
+
+test('la pause reconnaît les anciennes clés pointées et conserve la séparation privée', async () => {
+  const { api, chrome, message, session, tabs, sent } = siteHarness();
+  tabs[1].url = 'https://example.com./article';
+  tabs[3].url = 'https://example.com./';
+  session.peekPausedSites = ['normal:example.com.', 'normal:example.com', 'private:example.com.', 'private:[::1]'];
+  assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 1 })).paused, true);
+  assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 2 })).paused, true);
+  let badge;
+  chrome.action.setBadgeText = async details => { badge = details.text; };
+  chrome.action.setTitle = async () => {};
+  await api.updatePauseBadge(tabs[1]);
+  assert.equal(badge, 'II');
+  const unpause = await message({ type: 'SET_SITE_PAUSE', tabId: 2, expectedHostname: 'example.com.', paused: false });
+  assert.equal(unpause.ok, true);
+  assert.equal(unpause.hostname, 'example.com');
+  assert.deepEqual(session.peekPausedSites, ['private:example.com', 'private:[::1]']);
+  assert.deepEqual(sent.map(item => item.id), [1, 2]);
+  assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 4 })).paused, true);
+});
+
+test('une règle rapide vérifie encore la page source après la lecture des préférences', async () => {
+  for (const change of ['fermeture', 'navigation', 'navigation en cours']) {
+    const { chrome, message, local, tabs } = siteHarness();
+    const get = chrome.storage.local.get;
+    let unblock;
+    const readStarted = new Promise(resolve => {
+      chrome.storage.local.get = (...args) => new Promise(done => {
+        unblock = () => done(get(...args));
+        resolve();
+      });
+    });
+    const saving = message({ type: 'SET_DOMAIN_RULE', url: 'https://target.example/', mode: 'compact' }, previewSource);
+    await readStarted;
+    if (change === 'fermeture') tabs.shift();
+    else if (change === 'navigation') tabs[0].url = 'https://example.com/another-page';
+    else tabs[0].pendingUrl = 'https://other.example/';
+    unblock();
+    assert.equal((await saving).ok, false, change);
+    assert.equal(local.domainRules, 'other.example = overlay', change);
+  }
+});
+
+test('une règle rapide exige un onglet source principal et vise le domaine prévisualisé', async () => {
+  const { message, local } = siteHarness();
+  const rule = { type: 'SET_DOMAIN_RULE', url: 'https://target.example/path', mode: 'compact' };
+  assert.equal((await message({ ...rule, tabId: 1 })).ok, false);
+  assert.equal((await message(rule, { ...previewSource, frameId: 2 })).ok, false);
+  assert.equal((await message(rule, previewSource)).ok, true);
+  assert.equal(local.domainRules, 'other.example = overlay\ntarget.example = compact');
+});
+
+test('une ancienne commande de pause refuse un onglet arrivé sur un autre domaine', async () => {
+  const { message, session, tabs } = siteHarness();
+  const pause = { type: 'SET_SITE_PAUSE', tabId: 1, expectedHostname: 'example.com', paused: true };
+  tabs[0].pendingUrl = 'https://other.example/';
+  assert.equal((await message(pause)).ok, false);
+  tabs[0].url = tabs[0].pendingUrl;
+  delete tabs[0].pendingUrl;
+  assert.equal((await message(pause)).ok, false);
+  assert.equal(session.peekPausedSites, undefined);
 });
 
 test('un échec de stockage de pause ou de règle est signalé et ne bloque pas la suite', async () => {
   const { chrome, message, configure } = siteHarness();
   chrome.storage.session.set = async () => { throw new Error('storage failed'); };
-  assert.equal((await message({ type: 'SET_SITE_PAUSE', tabId: 1, paused: true })).ok, false);
+  assert.equal((await message({ type: 'SET_SITE_PAUSE', tabId: 1, expectedHostname: 'example.com', paused: true })).ok, false);
   configure(chrome);
   assert.equal((await message({ type: 'GET_SITE_PAUSE', tabId: 1 })).paused, false);
   chrome.storage.local.set = async () => { throw new Error('storage failed'); };
-  assert.equal((await message({ type: 'SET_DOMAIN_RULE', url: 'https://example.com/', mode: 'compact' })).ok, false);
+  assert.equal((await message({ type: 'SET_DOMAIN_RULE', url: 'https://example.com/', mode: 'compact' }, previewSource)).ok, false);
   configure(chrome);
-  assert.equal((await message({ type: 'SET_DOMAIN_RULE', url: 'https://example.com/', mode: 'compact' })).ok, true);
+  assert.equal((await message({ type: 'SET_DOMAIN_RULE', url: 'https://example.com/', mode: 'compact' }, previewSource)).ok, true);
 });
 
 test('Firefox : scripts sans importScripts, paramètres et fenêtres compactes sur l’écran source', async () => {
@@ -438,7 +562,6 @@ test('Firefox : scripts sans importScripts, paramètres et fenêtres compactes s
   const worker = settingsWindowHarness(source, null, { firefox: true });
   assert.equal(worker.api.importScripts, undefined);
   assert.equal(worker.api.chrome, undefined);
-  worker.chrome.runtime.getURL = name => `moz-extension://test/${name}`;
   await worker.api.openSettingsWindow({ id: 12, windowId: 7 });
   assert.equal(worker.creations[0].url, 'moz-extension://test/popup.html?sourceTabId=12');
   assert.equal(worker.creations[0].left, -1420);
@@ -474,13 +597,13 @@ test('Firefox : le menu contextuel et la commande utilisent les API à promesses
 
 test('Firefox : pause de site, règles et stockage de session après redémarrage', async () => {
   const worker = siteHarness({ firefox: true });
-  assert.equal((await worker.message({ type: 'SET_SITE_PAUSE', tabId: 1, paused: true })).ok, true);
+  assert.equal((await worker.message({ type: 'SET_SITE_PAUSE', tabId: 1, expectedHostname: 'example.com', paused: true })).ok, true);
   assert.deepEqual(worker.sent.map(item => item.id), [1, 2]);
   const restarted = loadWorker(storageHarness(), { firefox: true });
   worker.configure(restarted.chrome);
   assert.equal((await restarted.api.handleSiteSettings({ type: 'GET_SITE_PAUSE', tabId: 2 }, {})).paused, true);
   assert.equal((await restarted.api.handleSiteSettings({ type: 'GET_SITE_PAUSE', tabId: 4 }, {})).paused, false);
-  await worker.message({ type: 'SET_DOMAIN_RULE', url: request.url, mode: 'compact' });
+  await worker.message({ type: 'SET_DOMAIN_RULE', url: request.url, mode: 'compact' }, previewSource);
   assert.match(worker.local.domainRules, /example.com = compact/);
 });
 
@@ -510,6 +633,7 @@ function localArea(initial = {}) {
 function mutationHarness(options, local = localArea({ domainRules: 'other.example = overlay' })) {
   const worker = loadWorker(storageHarness(), options);
   worker.chrome.storage.local = local;
+  worker.chrome.tabs.get = async id => id === previewSource.tab.id ? { id, url: previewSource.url } : undefined;
   const message = (data, sender = {}) => new Promise(resolve => {
     assert.equal(worker.chrome.runtime.onMessage.listener(data, sender, resolve), true);
   });
@@ -567,6 +691,20 @@ test('une règle modifiée ailleurs produit un conflit de domaine', async () => 
   assert.match(local.snapshot().domainRules, /example\.com = compact/);
 });
 
+test('une ancienne règle dupliquée peut être modifiée en prenant sa première occurrence comme référence', async () => {
+  const domainRules = 'example.com = compact\n*.EXAMPLE.com = overlay\ndocs.example.com = blocked';
+  const { local, message } = mutationHarness(undefined, localArea({ domainRules }));
+  const updated = await message({
+    type: 'MUTATE_SETTINGS', domainRules: [{ domain: 'example.com', mode: 'blocked', expected: 'compact' }]
+  });
+  assert.equal(updated.ok, true);
+  assert.equal(updated.conflict, undefined);
+  assert.equal(local.snapshot().domainRules, 'docs.example.com = blocked\nexample.com = blocked');
+  const removed = await message({ type: 'SET_DOMAIN_RULE', url: 'https://example.com/', mode: 'default' }, previewSource);
+  assert.equal(removed.ok, true);
+  assert.equal(local.snapshot().domainRules, 'docs.example.com = blocked');
+});
+
 test('une modification de thème fondée sur une version ancienne signale un conflit', async () => {
   const { local, message } = mutationHarness();
   const colors = { customAccent: '#123456' };
@@ -581,7 +719,7 @@ test('une modification de thème fondée sur une version ancienne signale un con
 test('la règle rapide et les mutations de préférences partagent la même file', async () => {
   const { local, message } = mutationHarness();
   await Promise.all([
-    message({ type: 'SET_DOMAIN_RULE', url: 'https://quick.example/page', mode: 'compact' }),
+    message({ type: 'SET_DOMAIN_RULE', url: 'https://quick.example/page', mode: 'compact' }, previewSource),
     message({ type: 'MUTATE_SETTINGS', domainRules: [{ domain: 'draft.example', mode: 'blocked', expected: null }] })
   ]);
   assert.match(local.snapshot().domainRules, /quick\.example = compact/);

@@ -1,5 +1,98 @@
 # État du projet
 
+**Version locale 1.0.2 — 4 décembre 2026.** Les 17 correctifs de la revue
+sont inclus dans les ZIP Chrome et Firefox préparés dans `dist/packages`.
+Le lot comprend aussi la simplification des paramètres et la modification
+des thèmes personnels. La publication GitHub et la signature Firefox
+restent en attente.
+[Revue de code](../REVUE_DE_CODE.md) · [Vérifications](verifications.md#version-locale-102--4-décembre-2026)
+
+**Recette complémentaire Chrome — 4 décembre 2026.** Chrome ouvre les
+paramètres d’un onglet privé dans une fenêtre normale en conservant cet onglet
+comme source. Le conflit sur une préférence, les gestes de redimensionnement
+et la reprise du worker dans une fenêtre compacte ont été vérifiés dans
+l’extension chargée.
+[Vérifications](verifications.md#mode-privé-conflits-et-reprise-du-worker-dans-chrome--4-décembre-2026)
+
+**Extensions chargées — 4 décembre 2026.** Les essais avec Chrome et Firefox
+sur des profils temporaires confirment l’aperçu, le retour du focus après Échap,
+les alternatives en cas de refus d’iframe, le filtrage d’un hôte exclu et
+l’annulation de la réinitialisation.
+[Vérifications](verifications.md#extensions-chargées-dans-chrome-et-firefox--4-décembre-2026)
+
+**Archives et mutations par lot — 4 décembre 2026.** Le script prépare les
+deux ZIP et leurs empreintes avant leur mise en place. Une mise en place
+interrompue peut être restaurée. Le réducteur de règles indexe les domaines
+une fois par lot et garde la règle initiale comme référence de conflit.
+[Vérifications](verifications.md#reprise-des-archives-et-mutations-par-lot--4-décembre-2026)
+
+**Dépendances de CI — 4 décembre 2026.** Les trois dépendances transitives
+signalées dans S-02 ont été mises à jour. Le workflow audite le verrouillage
+de l’outillage avant son installation. Voir [Vérifications](verifications.md#audit-des-dépendances-de-ci--4-décembre-2026).
+
+**Confirmation de réinitialisation — 4 décembre 2026.** La fenêtre de
+paramètres affiche les nombres de thèmes et de règles concernés et permet
+d’exporter une sauvegarde avant de confirmer. Une modification concurrente
+des réglages demande une nouvelle confirmation.
+
+**Retour de copie de l’URL — 4 décembre 2026.** L’aperçu annonce la réussite
+ou l’échec du presse-papiers. En cas d’échec, le bouton **Copier manuellement**
+ouvre une boîte de dialogue native pour sélectionner l’adresse.
+
+**Dialogue d’aperçu — 4 décembre 2026.** Le panneau et sa barre d’actions
+font partie du même dialogue accessible, y compris les boutons Paramètres,
+Nouvel onglet et Fermer.
+
+**Fermeture après passage en fenêtre compacte — 4 décembre 2026.** Le bouton
+de la barre et celui proposé après un chargement non confirmé respectent la
+préférence enregistrée. Lorsque la fermeture est activée, l’aperçu se ferme
+après confirmation de l’ouverture.
+
+**Échap depuis une iframe compacte — 4 décembre 2026.** Le raccourci atteint
+le document principal du même onglet et suit la préférence **Fermer avec
+Échap**. La composition de texte et les événements réservés par la page
+restent prioritaires.
+
+**Noms d’hôte avec un point final — 4 décembre 2026.** Les règles, les listes
+et la pause traitent les variantes avec et sans point final de la même façon.
+Les pauses de session déjà enregistrées restent applicables dans leur
+contexte normal ou privé.
+
+**Liste d’autorisation vide — 4 décembre 2026.** Une liste sans domaine
+valide ne donne aucune autorisation. Les règles explicites gardent leur
+priorité et l’import signale une liste d’autorisation vide.
+
+**Modification des thèmes personnels — 4 décembre 2026.** Le bouton
+**Modifier ce thème** ouvre la palette et permet de renommer le thème choisi.
+La sauvegarde met à jour la même entrée et le bouton d’annulation restaure la
+palette enregistrée. Voir [Thèmes](themes.md#bibliothèque-personnelle).
+
+**Contexte des règles rapides — 4 décembre 2026.** Le worker vérifie que
+l’onglet source affiche toujours la page qui a déclenché l’enregistrement.
+Une réponse retardée ne remplace pas l’état d’un nouvel aperçu.
+L’ancienne commande de pause vérifie le domaine avant d’écrire.
+
+**Règles importées en double — 4 décembre 2026.** La lecture et l’import des
+préférences conservent la première règle effective pour chaque domaine. Les
+sous-domaines gardent leur priorité et les notes du fichier restent conservées.
+
+**Deuxième lot de la revue du 4 décembre 2026.** Les déclencheurs d’aperçu
+attendent la lecture des réglages et de la pause. Une ouverture compacte
+est liée à l’aperçu qui l’a demandée et ne modifie pas la destination d’un
+autre aperçu. Voir le [guide d’utilisation](utilisation.md).
+
+**Premier lot de la revue du 4 décembre 2026.** Les URL de navigation d’iframe
+circulent par la messagerie de l’extension, les paramètres d’un onglet privé
+Chrome s’ouvrent dans une fenêtre normale et l’export s’interrompt si la lecture
+échoue. Suivre les autres constats dans les [travaux restants](travaux-restants.md).
+
+**Simplification des paramètres — 4 décembre 2026.** La fenêtre présente
+Utilisation, Apparence et Données, et se ferme avec Échap. L’onglet Sites et
+le volet Exceptions par site ont été retirés. Les règles et listes déjà
+enregistrées restent actives et compatibles avec les sauvegardes JSON.
+La règle rapide est disponible depuis l’aperçu intégré.
+Voir le [guide d’utilisation](utilisation.md#règles-par-domaine).
+
 **Sauvegarde du panneau intégré — 18 novembre 2026.** Les corrections C1 et C2
 de la [revue du 6 novembre](revue-code-2026-11-06.md) sont en place localement.
 Le panneau préserve les saisies concurrentes, signale les conflits et garde les
@@ -8,7 +101,7 @@ worker dans le stockage de l’extension. Voir les
 [vérifications](verifications.md#sauvegarde-du-panneau-intégré--18-novembre-2026).
 Les essais avec l’extension chargée restent à faire.
 
-État local au 21 octobre 2026. Version actuelle de `manifest.json` et `package.json` : `1.0.1`. Les sources étaient à cette version au début de la tâche d’automatisation. `npm run package` actualise maintenant les dossiers chargeables et les archives en une commande; `npm run dev` maintient ces sorties à jour tant que le terminal reste actif. Recharger l’extension dans le navigateur reste nécessaire. Les sections suivantes conservent les résultats historiques du même jour. Aucun changement de version, commit, push ou publication effectué pour cette automatisation.
+Au début de l’automatisation du 21 octobre 2026, les sources portaient la version `1.0.1`. `npm run package` actualise les dossiers chargeables et les archives en une commande. `npm run dev` maintient ces sorties à jour tant que le terminal reste actif. Recharger l’extension dans le navigateur reste nécessaire. Les sections suivantes conservent les résultats historiques du même jour.
 
 
 ## Fonctionnement et décisions

@@ -4,15 +4,56 @@ const path = require("node:path");
 const test = require("node:test");
 const vm = require("node:vm");
 
-function loadSettings() {
+function loadSettings(Url = URL) {
   const source = fs.readFileSync(path.join(__dirname, "..", "..", "settings.js"), "utf8");
-  const context = { URL };
+  const context = { URL: Url };
   vm.createContext(context);
-  vm.runInContext(`${source}\nthis.exportsForTest = { PEEK_DEFAULT_SETTINGS, peekEstimateOverlayPanelSize, setPeekDomainRule, cleanPeekSavedThemes, parsePeekSettingsImport, PEEK_THEME_PRESETS, PEEK_SETTING_OPTIONS, applyPeekTheme, cleanPeekSettings, parseDomainList, parseDomainRules, getDomainRule, isPeekAllowedForHost, peekOverlayViewportPosition };`, context);
+  vm.runInContext(`${source}\nthis.exportsForTest = { PEEK_DEFAULT_SETTINGS, peekEstimateOverlayPanelSize, setPeekDomainRule, cleanPeekSavedThemes, parsePeekSettingsImport, PEEK_THEME_PRESETS, PEEK_SETTING_OPTIONS, applyPeekTheme, cleanPeekSettings, parseDomainList, parseDomainRules, getDomainRule, isPeekAllowedForHost, shouldAutoCompact, peekOverlayViewportPosition, applySettingsMutation };`, context);
   return context.exportsForTest;
 }
 
 const settings = loadSettings();
+
+test("une mutation par lot conserve les notes, l’ordre et la référence initiale des conflits", () => {
+  const current = settings.cleanPeekSettings({
+    domainRules: "… note ; one.example = split, untouched.example = blocked\ntwo.example: compact"
+  });
+  const domainRules = [
+    { domain: "one.example", mode: "compact", expected: "overlay" },
+    { domain: "two.example", mode: "default", expected: "compact" },
+    { domain: "new.example", mode: "overlay", expected: null },
+    { domain: "https://ONE.example./path", mode: "blocked", expected: "overlay" }
+  ];
+  const result = settings.applySettingsMutation(current, { domainRules });
+  assert.equal(result.conflict, undefined);
+  assert.equal(result.settings.domainRules, "… note\nuntouched.example = blocked\nnew.example = overlay\none.example = blocked");
+
+  domainRules[3].expected = "compact";
+  const rejected = settings.applySettingsMutation(current, { domainRules, scalars: [{ key: "closeWithEsc", value: false }] });
+  assert.equal(rejected.settings, current);
+  assert.equal(rejected.conflict.kind, "domainRule");
+  assert.equal(rejected.conflict.key, "one.example");
+  assert.equal(rejected.conflict.actual, "overlay");
+});
+
+test("le traitement d’un lot parcourt les règles avec un coût proportionnel à sa taille", () => {
+  let parsedUrls = 0;
+  class CountingUrl extends URL {
+    constructor(value) {
+      super(value);
+      parsedUrls++;
+    }
+  }
+  const { cleanPeekSettings, applySettingsMutation } = loadSettings(CountingUrl);
+  const domains = Array.from({ length: 1000 }, (_, index) => `site-${index}.example`);
+  const current = cleanPeekSettings({ domainRules: domains.map(domain => `${domain} = overlay`).join("\n") });
+  parsedUrls = 0;
+  const domainRules = domains.map(domain => ({ domain, mode: "compact", expected: "overlay" }));
+  const result = applySettingsMutation(current, { domainRules });
+  assert.equal(result.conflict, undefined);
+  assert.equal(result.settings.domainRules, domains.map(domain => `${domain} = compact`).join("\n"));
+  assert.ok(parsedUrls <= 6 * domains.length, `${parsedUrls} URL analysées pour ${domains.length} règles`);
+});
 
 test("normalise les réglages importés", () => {
   const clean = settings.cleanPeekSettings({
@@ -42,6 +83,32 @@ test("la règle de domaine la plus spécifique est retenue", () => {
     domainRules: "example.com = compact\ndocs.example.com = overlay"
   });
   assert.equal(JSON.stringify(rule), JSON.stringify({ domain: "docs.example.com", mode: "overlay" }));
+});
+
+test("une liste d’autorisation sans domaine valide ne donne aucune autorisation", () => {
+  for (const domainList of ["", " , ; \n", "adresse invalide, https://"]) {
+    const config = { domainListMode: "whitelist", domainList };
+    assert.equal(settings.isPeekAllowedForHost("example.com", config), false);
+    assert.equal(settings.isPeekAllowedForHost("example.com", { ...config, domainListMode: "blacklist" }), true);
+    assert.equal(settings.isPeekAllowedForHost("example.com", { ...config, domainListMode: "off" }), true);
+  }
+  const populated = { domainListMode: "whitelist", domainList: "example.com, adresse invalide" };
+  assert.equal(settings.isPeekAllowedForHost("sub.example.com", populated), true);
+  assert.equal(settings.isPeekAllowedForHost("other.com", populated), false);
+});
+
+test("le point DNS final conserve les correspondances exactes et héritées", () => {
+  const domainRules = "example.com = blocked\ndocs.example.com = overlay";
+  assert.equal(settings.getDomainRule("example.com.", { domainRules }).mode, "blocked");
+  assert.equal(settings.getDomainRule("guide.DOCS.example.com.", { domainRules }).mode, "overlay");
+  assert.equal(settings.getDomainRule("other-example.com.", { domainRules }), null);
+  const domainList = "example.com.";
+  assert.equal(settings.isPeekAllowedForHost("docs.example.com.", { domainListMode: "blacklist", domainList }), false);
+  assert.equal(settings.isPeekAllowedForHost("docs.example.com.", { domainListMode: "whitelist", domainList }), true);
+  assert.equal(settings.shouldAutoCompact(new URL("https://www.youtube.com./"), { autoCompactFallback: true }), true);
+  assert.equal(settings.shouldAutoCompact(new URL("https://docs.example.com./"), {
+    autoCompactFallback: true, compactFallbackDomains: domainList
+  }), true);
 });
 
 test("positionne le panneau sans sortir du viewport", () => {
@@ -79,6 +146,22 @@ test("un ancien export split est importé en aperçu et les nouvelles règles sp
   assert.equal(imported.domainRules, "first.example = overlay, second.example:compact\nnotes à préserver");
   assert.equal(settings.cleanPeekSettings(imported).domainRules, imported.domainRules);
   assert.throws(() => settings.setPeekDomainRule('', 'first.example', 'split'), /invalide/);
+});
+
+test("la lecture et l’import conservent la première règle effective et les domaines distincts", () => {
+  const domainRules = "  *.EXAMPLE.com: split, https://example.com/path = blocked; docs.example.com = compact\r\nnotes à préserver\nexample.com. = compact";
+  const expected = "  *.EXAMPLE.com: overlay; docs.example.com = compact\r\nnotes à préserver";
+  const imported = settings.parsePeekSettingsImport(JSON.stringify({ domainRules, theme: "nord" }));
+  assert.equal(imported.domainRules, expected);
+  assert.equal(imported.theme, "nord");
+  assert.equal(settings.cleanPeekSettings({ domainRules }).domainRules, expected);
+  assert.equal(settings.cleanPeekSettings(imported).domainRules, expected);
+  assert.deepEqual(Array.from(settings.parseDomainRules(domainRules), rule => [rule.domain, rule.mode]), [
+    ["docs.example.com", "compact"],
+    ["example.com", "overlay"]
+  ]);
+  assert.equal(settings.getDomainRule("test.example.com", { domainRules }).mode, "overlay");
+  assert.equal(settings.getDomainRule("test.docs.example.com", imported).mode, "compact");
 });
 
 

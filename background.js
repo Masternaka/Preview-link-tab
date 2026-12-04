@@ -36,7 +36,9 @@ function openSettingsWindow(tab) {
 // Chrome's spanning incognito mode cannot create an extension page in an
 // incognito window from the shared worker; its settings page is opened in a
 // normal window while keeping sourceTabId. Firefox keeps the source context.
-const SETTINGS_INCOGNITO_POLICY = typeof browser !== "undefined" ? "source" : "normal";
+const SETTINGS_INCOGNITO_POLICY = extensionApi.runtime.getURL("/").startsWith("moz-extension:")
+  ? "source"
+  : "normal";
 
 async function createOrFocusSettingsWindow(tab) {
   const url = new URL(extensionApi.runtime.getURL("popup.html"));
@@ -117,6 +119,22 @@ extensionApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch(() => sendResponse({ ok: false }));
     return true;
   }
+  if (message?.type === "REPORT_PREVIEW_FRAME") {
+    relayPreviewFrame(message, sender)
+      .then(result => sendResponse({ ok: result?.ok === true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
+  if (message?.type === "ESCAPE_FROM_FRAME") {
+    const tabId = sender.tab?.id;
+    if (!Number.isInteger(tabId) || !(sender.frameId > 0)) return false;
+    extensionApi.tabs.sendMessage(tabId, {
+      type: "FRAME_ESCAPE", requestId: message.requestId
+    }, { frameId: 0 })
+      .then(() => sendResponse({ ok: true }))
+      .catch(() => sendResponse({ ok: false }));
+    return true;
+  }
   if (["GET_READING_POSITION", "SAVE_READING_POSITION"].includes(message?.type)) {
     const operation = readingPositionsQueue.then(() => handleReadingPosition(message, sender));
     readingPositionsQueue = operation.catch(() => {});
@@ -125,7 +143,7 @@ extensionApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true;
   }
   if (message?.type === "SET_DOMAIN_RULE") {
-    const operation = queueSettingsMutation(() => setDomainRuleFromMessage(message));
+    const operation = queueSettingsMutation(() => setDomainRuleFromMessage(message, sender));
     operation.then(result => sendResponse({ ok: true, ...result }))
       .catch(error => sendResponse({ ok: false, error: error.message }));
     return true;
@@ -174,6 +192,20 @@ extensionApi.runtime.onMessage.addListener((message, sender, sendResponse) => {
   return false;
 });
 
+async function relayPreviewFrame(message, sender) {
+  const tabId = sender.tab?.id;
+  if (!Number.isInteger(tabId) || !(sender.frameId > 0) ||
+      typeof message.requestId !== "string" || !/^[a-f0-9]{32}$/.test(message.requestId) ||
+      typeof message.url !== "string" || !isHttpUrl(message.url) || !isHttpUrl(sender.url)) {
+    return;
+  }
+  const url = new URL(message.url);
+  if (url.origin !== new URL(sender.url).origin) return;
+  return extensionApi.tabs.sendMessage(tabId, {
+    type: "PREVIEW_FRAME_REPORTED", requestId: message.requestId, url: url.href
+  }, { frameId: 0 });
+}
+
 async function openCompactWindow(message, sender) {
   const sourceWindow = sender.tab?.windowId
     ? await extensionApi.windows.get(sender.tab.windowId)
@@ -201,14 +233,17 @@ async function openCompactWindow(message, sender) {
   const tabId = createdWindow?.tabs?.[0]?.id;
   if (tabId) {
     compactTabIds.add(tabId);
-    await rememberCompactWindow(windowId, tabId);
+    // The window is already open. Keep the in-memory registration if the
+    // session write fails so callers do not open a duplicate tab.
+    await rememberCompactWindow(windowId, tabId).catch(() => {});
   }
   return { windowId, tabId };
 }
 
 async function closeCompactWindow(message, sender) {
-  const windowId = message?.windowId ?? sender.tab?.windowId;
-  if (!windowId || !(await isCompactWindow(windowId))) {
+  const windowId = sender.tab?.windowId;
+  if (sender.frameId !== 0 || windowId == null ||
+      (message.windowId != null && message.windowId !== windowId) || !(await isCompactWindow(windowId))) {
     return false;
   }
   await extensionApi.windows.remove(windowId);
@@ -390,15 +425,27 @@ function clampNumber(value, min, max, fallback) {
 
 
 function pausedSiteKey(tab) {
-  if (!isHttpUrl(tab?.url)) throw new Error("Cette action est disponible sur une page web.");
-  return `${tab.incognito ? "private" : "normal"}:${new URL(tab.url).hostname}`;
+  const hostname = isHttpUrl(tab?.url) ? normalizePeekHostname(new URL(tab.url).hostname) : "";
+  if (!hostname) throw new Error("Cette action est disponible sur une page web.");
+  return `${tab.incognito ? "private" : "normal"}:${hostname}`;
+}
+
+async function readPausedSiteKeys() {
+  const stored = await extensionApi.storage.session.get(PAUSED_SITES_KEY);
+  const keys = stored[PAUSED_SITES_KEY];
+  const pausedSites = new Set();
+  for (const key of Array.isArray(keys) ? keys : []) {
+    const match = typeof key === "string" && key.match(/^(normal|private):(.+)$/);
+    const hostname = match && normalizePeekHostname(match[2]);
+    if (hostname) pausedSites.add(`${match[1]}:${hostname}`);
+  }
+  return pausedSites;
 }
 
 async function updatePauseBadge(tab, paused) {
   if (!extensionApi.action?.setBadgeText || tab?.id == null) return;
   if (paused == null) {
-    const stored = await extensionApi.storage.session.get(PAUSED_SITES_KEY);
-    paused = isHttpUrl(tab.url) && (stored[PAUSED_SITES_KEY] || []).includes(pausedSiteKey(tab));
+    paused = isHttpUrl(tab.url) && (await readPausedSiteKeys()).has(pausedSiteKey(tab));
   }
   await extensionApi.action.setBadgeText({ tabId: tab.id, text: paused ? "II" : "" });
   await extensionApi.action.setTitle({ tabId: tab.id, title: paused ? "Aperçu en pause sur ce site — cliquer pour réactiver" : "Preview link tab settings" });
@@ -416,23 +463,33 @@ async function readStoredSettings() {
   return cleanPeekSettings(await extensionApi.storage.local.get(PEEK_DEFAULT_SETTINGS));
 }
 
-async function mutateSettings(message) {
+async function mutateSettings(message, validateBeforeWrite) {
   const result = applySettingsMutation(await readStoredSettings(), message);
   if (!result.conflict) {
+    if (validateBeforeWrite) await validateBeforeWrite();
     await extensionApi.storage.local.set(result.settings);
   }
   return result;
 }
 
-async function setDomainRuleFromMessage(message) {
+async function setDomainRuleFromMessage(message, sender) {
   if (!isHttpUrl(message.url)) throw new Error("Adresse de site invalide.");
-  const hostname = new URL(message.url).hostname;
-  const result = await mutateSettings({ domainRules: [{ domain: hostname, mode: message.mode }] });
+  if (sender.frameId !== 0 || !Number.isInteger(sender.tab?.id) || !isHttpUrl(sender.url)) {
+    throw new Error("Ouvrez cette action depuis un aperçu.");
+  }
+  const sourceUrl = new URL(sender.url).href;
+  const hostname = normalizePeekHostname(new URL(message.url).hostname);
+  const result = await mutateSettings({ domainRules: [{ domain: hostname, mode: message.mode }] }, async () => {
+    const tab = await getSourceTab(sender.tab.id);
+    if (!isHttpUrl(tab.url) || new URL(tab.url).href !== sourceUrl ||
+        (tab.pendingUrl && (!isHttpUrl(tab.pendingUrl) || new URL(tab.pendingUrl).href !== sourceUrl))) {
+      throw new Error("La page d’origine a changé.");
+    }
+  });
   return { domainRules: result.settings.domainRules, hostname };
 }
 
-async function handleSiteSettings(message, sender) {
-  const tabId = sender.tab?.id ?? message.tabId;
+async function getSourceTab(tabId) {
   if (!Number.isInteger(tabId)) throw new Error("Ouvrez cette action depuis un onglet.");
   let tab;
   try {
@@ -441,24 +498,34 @@ async function handleSiteSettings(message, sender) {
     throw new Error("L’onglet d’origine a été fermé.");
   }
   if (!tab) throw new Error("L’onglet d’origine a été fermé.");
+  return tab;
+}
+
+async function handleSiteSettings(message, sender) {
+  const tabId = sender.tab?.id ?? message.tabId;
+  const pausedSites = await readPausedSiteKeys();
+  const tab = await getSourceTab(tabId);
   const key = pausedSiteKey(tab);
-  const stored = await extensionApi.storage.session.get(PAUSED_SITES_KEY);
-  const pausedSites = new Set(Array.isArray(stored[PAUSED_SITES_KEY]) ? stored[PAUSED_SITES_KEY] : []);
+  const hostname = normalizePeekHostname(new URL(tab.url).hostname);
   if (message.type === "SET_SITE_PAUSE") {
     if (typeof message.paused !== "boolean") throw new Error("État de pause invalide.");
+    if (normalizePeekHostname(message.expectedHostname) !== hostname ||
+        (tab.pendingUrl && (!isHttpUrl(tab.pendingUrl) || normalizePeekHostname(new URL(tab.pendingUrl).hostname) !== hostname))) {
+      throw new Error("Le site d’origine a changé.");
+    }
     message.paused ? pausedSites.add(key) : pausedSites.delete(key);
     await extensionApi.storage.session.set({ [PAUSED_SITES_KEY]: [...pausedSites] });
     const tabs = await extensionApi.tabs.query({});
     await Promise.allSettled(tabs.filter(item => isHttpUrl(item.url) && pausedSiteKey(item) === key).map(async item => {
       await updatePauseBadge(item, message.paused).catch(() => {});
       await extensionApi.tabs.sendMessage(item.id, {
-        type: "SITE_PAUSE_CHANGED", hostname: new URL(tab.url).hostname, paused: message.paused
+        type: "SITE_PAUSE_CHANGED", hostname, paused: message.paused
       });
     }));
   }
   const paused = pausedSites.has(key);
   await updatePauseBadge(tab, paused).catch(() => {});
-  return { paused, hostname: new URL(tab.url).hostname };
+  return { paused, hostname };
 }
 
 // Session-only, bounded storage. Never use a website's localStorage, and keep

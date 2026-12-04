@@ -276,6 +276,11 @@ alléger l’interface. Aucune option n’est retirée par cette documentation.
 
 ## Utilité de l’onglet Sites
 
+**Suivi au 4 décembre 2026.** L’onglet et le volet **Exceptions par site** ont
+été retirés de la fenêtre de paramètres. L’aperçu intégré conserve sa règle
+rapide. Les règles et listes existantes restent actives. Voir le
+[guide d’utilisation](utilisation.md#règles-par-domaine).
+
 **Avis produit : une gestion complète des sites n’est pas indispensable pour
 cette extension.** L’aperçu nécessite déjà une action explicite; les restrictions
 par domaine ont donc moins d’intérêt que pour un aperçu automatique au survol.

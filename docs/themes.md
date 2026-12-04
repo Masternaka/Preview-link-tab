@@ -33,6 +33,12 @@ restaurant le brouillon personnel sans le remplacer par les couleurs du thème c
 
 ## Bibliothèque personnelle
 
+Pour modifier un thème existant, sélectionnez-le dans **Mes thèmes**, puis
+ouvrez le volet **Mes thèmes** et cliquez sur **Modifier ce thème**. Changez
+les couleurs ou le nom, puis cliquez sur **Enregistrer les modifications**.
+La miniature suit la saisie et la sauvegarde met à jour la même entrée.
+**Annuler la modification** rétablit la dernière palette enregistrée.
+
 **Copier vers Personnalisé** prépare les couleurs du thème sélectionné pour
 modification. **Enregistrer ce thème** sauvegarde la palette sous le nom saisi,
 ou remplace celle du même nom. Les entrées de **Mes thèmes** sont disponibles

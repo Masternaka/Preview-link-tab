@@ -47,6 +47,8 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: tools/ci/package-lock.json
+      - name: Vérifier les avis de sécurité de l’outillage
+        run: npm audit --prefix tools/ci --package-lock-only --audit-level=moderate
       - name: Installer les outils verrouillés
         run: npm ci --prefix tools/ci --no-audit --no-fund
       - name: Installer Chromium et ses bibliothèques
